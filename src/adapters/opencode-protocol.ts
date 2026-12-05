@@ -43,7 +43,7 @@ import { Protocol } from "@opencode/ai/route"
 import { AIError, ProviderInternalError, Usage } from "@opencode/ai/effect"
 import type { FinishReason, LLMEvent, LLMRequest } from "@opencode/ai/effect"
 
-import { parseAgentOutput } from "../core/parse.js"
+import { parseAgentOutput, recoverTruncatedText } from "../core/parse.js"
 import type { AgentOutput } from "../core/parse.js"
 import { carriesToolResult, judgeCall, loopMessage, loopScope } from "../core/tool-repetition.js"
 import type { CallFingerprint } from "../core/tool-repetition.js"
@@ -721,15 +721,26 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
       // is actually something to read.
       const parsed =
         next.buffer.trim() === "" ? undefined : parseAgentOutput(next.buffer, next.catalog)
+      let output: AgentOutput | undefined
       if (parsed !== undefined && !parsed.ok) {
-        // The protocol turns this marker into a stream failure, not a finish.
-        events.push({ type: "step-finish", index: next.step, reason: { normalized: "error" } })
-        events.push({ type: "provider-error", message: parsed.error.message })
-        return { state: { ...next, stepFinished: true, terminal: true }, events }
+        // A stream cut inside a valid `{"type":"text"}` object keeps the text
+        // it already wrote: losing it would turn work that was actually done
+        // into a bare error, and leave a caller with no answer to read. Every
+        // other violation - prose, unknown type, invented tool - still fails.
+        const recovered = recoverTruncatedText(next.buffer)
+        if (recovered === undefined) {
+          // The protocol turns this marker into a stream failure, not a finish.
+          events.push({ type: "step-finish", index: next.step, reason: { normalized: "error" } })
+          events.push({ type: "provider-error", message: parsed.error.message })
+          return { state: { ...next, stepFinished: true, terminal: true }, events }
+        }
+        output = { type: "text", text: recovered }
+      } else if (parsed !== undefined) {
+        output = parsed.output
       }
 
       const emitted =
-        parsed === undefined ? { state: next, events: [] } : emitOutput(next, parsed.output)
+        output === undefined ? { state: next, events: [] } : emitOutput(next, output)
       events.push(...emitted.events)
       next = emitted.state
       // A refused call has already emitted this turn's error **and** its terminal
@@ -778,14 +789,20 @@ export const halt = (state: ReducerState): Reduction => {
     events.push({ type: "reasoning-end", id: next.reasoning })
     next = { ...next, reasoning: null }
   }
-  // The buffer is read here, and **only if it is complete**. A stream interrupted
-  // in the middle of a JSON has nothing usable - rendering it would produce a
-  // half-eaten transcript - but a stream whose answer arrived complete and that
-  // then dies on the `done` deserves to be shown.
+  // The buffer is read here when it is usable. A `{"type":"text"}` object cut
+  // before its closing quote keeps the text it already wrote; any other
+  // incomplete output is dropped rather than rendered as a half-eaten JSON.
   if (next.buffer.trim() !== "") {
     const parsed = parseAgentOutput(next.buffer, next.catalog)
+    let output: AgentOutput | undefined
     if (parsed.ok) {
-      const emitted = emitOutput(next, parsed.output)
+      output = parsed.output
+    } else {
+      const recovered = recoverTruncatedText(next.buffer)
+      if (recovered !== undefined) output = { type: "text", text: recovered }
+    }
+    if (output !== undefined) {
+      const emitted = emitOutput(next, output)
       events.push(...emitted.events)
       next = emitted.state
     }

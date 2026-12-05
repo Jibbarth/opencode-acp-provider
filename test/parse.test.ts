@@ -17,7 +17,7 @@
 
 import { describe, expect, test } from "bun:test"
 
-import { ParseError, parseAgentOutput } from "../src/core/parse.js"
+import { ParseError, parseAgentOutput, recoverTruncatedText } from "../src/core/parse.js"
 import { renderRequest } from "../src/core/prompt.js"
 import type { NormalizedRequest, NormalizedTool } from "../src/core/types.js"
 
@@ -394,5 +394,29 @@ describe("renderRequest - unreadable tool schemas", () => {
       tools: [{ name: "read", description: "", schema: "any object" }],
     })
     expect(rendered).toContain('"any object"')
+  })
+})
+
+describe("recoverTruncatedText", () => {
+  test("a text answer cut mid-proof keeps what was written", () => {
+    const raw = '{"type":"text","text":"### Proof\\nbatch 11 passed\\n### Pro'
+    expect(recoverTruncatedText(raw)).toBe("### Proof\nbatch 11 passed\n### Pro")
+  })
+
+  test("a dangling escape is dropped, a complete one survives", () => {
+    // One trailing backslash was cut in the middle of an escape; two form a
+    // complete `\\` and are one literal backslash in the answer.
+    expect(recoverTruncatedText('{"type":"text","text":"half \\')).toBe("half ")
+    expect(recoverTruncatedText('{"type":"text","text":"half \\\\',)).toBe("half \\")
+  })
+
+  test("anything else stays unrecovered", () => {
+    // Prose, a tool proposal, an object cut before the opening quote and a
+    // complete answer must keep their normal path (error or strict parse).
+    expect(recoverTruncatedText("Hello, I can help you.")).toBeUndefined()
+    expect(recoverTruncatedText('{"type":"tool","name":"read","arguments":{}}')).toBeUndefined()
+    expect(recoverTruncatedText('{"type":"text","text":')).toBeUndefined()
+    expect(recoverTruncatedText('{"type":"text","text":' + '"')).toBeUndefined()
+    expect(recoverTruncatedText('{"type":"text","text":"ok"}')).toBeUndefined()
   })
 })
