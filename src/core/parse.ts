@@ -302,3 +302,40 @@ export const parseAgentOutput = (
     "no JSON object of the shape {\"type\":\"text\"|\"tool\"} was found in the output",
   )
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Truncated text recovery
+// ─────────────────────────────────────────────────────────────────────────────
+
+const TEXT_PREFIX = '{"type":"text","text":"'
+
+/**
+ * Reads the text of an answer cut **inside** a valid `{"type":"text"}` object.
+ *
+ * Note: this is deliberately narrower than "any unparsable output". An agent
+ * answering in prose, with an unknown `type` or with an invented tool must keep
+ * failing with `provider-error`: rendering those as text would hide a contract
+ * violation. Only the unambiguous case is recovered - the contract's `text`
+ * field has started and the stream ended before its closing quote - so a long
+ * answer (a diff, a proof block) is not lost merely because the transport
+ * stopped.
+ *
+ * Note: escapes are decoded by `JSON.parse`, not by hand. A trailing
+ * backslash is the one dangling escape a truncation can leave; it is dropped
+ * rather than turning into a character the agent never wrote.
+ */
+export const recoverTruncatedText = (raw: string): string | undefined => {
+  if (!raw.startsWith(TEXT_PREFIX)) return undefined
+  let body = raw.slice(TEXT_PREFIX.length)
+  // An odd number of trailing backslashes is one dangling escape; an even
+  // number is a complete `\\` and must survive.
+  const trailing = /\\+$/.exec(body)?.[0].length ?? 0
+  if (trailing % 2 === 1) body = body.slice(0, -1)
+  if (body === "") return undefined
+  try {
+    const text: unknown = JSON.parse(`"${body}"`)
+    return typeof text === "string" && text.trim() !== "" ? text : undefined
+  } catch {
+    return undefined
+  }
+}

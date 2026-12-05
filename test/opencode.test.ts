@@ -606,9 +606,10 @@ describe("AcpEvent -> LLMEvent reducer", () => {
     )
   })
 
-  test("halt shows the buffer when complete, and drops it when truncated", () => {
-    // An answer that arrived whole, then a dead stream: it is shown. An answer cut
-    // in the middle of the JSON: dropping it beats rendering mangled JSON.
+  test("halt shows a complete answer, and the text of a cut one", () => {
+    // An answer that arrived whole, then a dead stream: it is shown. An answer
+    // cut inside a valid `text` object keeps its text; an unrecoverable JSON
+    // fragment is still dropped rather than rendered mangled.
     const complete = replay([say("already done")])
     expect(types(halt(complete.state).events)).toEqual([
       "step-start",
@@ -620,7 +621,19 @@ describe("AcpEvent -> LLMEvent reducer", () => {
     ])
 
     const truncated = replay([raw('{"type":"text","text":"jamais')])
-    expect(types(halt(truncated.state).events)).toEqual(["step-start", "step-finish", "finish"])
+    const flushed = halt(truncated.state)
+    expect(types(flushed.events)).toEqual([
+      "step-start",
+      "text-start",
+      "text-delta",
+      "text-end",
+      "step-finish",
+      "finish",
+    ])
+    expect(first(flushed.events, "text-delta").text).toBe("jamais")
+
+    const broken = replay([raw('{"type":"text","text":')])
+    expect(types(halt(broken.state).events)).toEqual(["step-start", "step-finish", "finish"])
   })
 
   test("halt has no effect after a done", () => {
@@ -716,6 +729,24 @@ describe("the core mechanism: the output contract becomes a tool-call", () => {
     // The message carries an excerpt of the output: the only thing that makes it
     // possible to understand *what* the agent got wrong.
     expect(first(events, "provider-error").message.length).toBeGreaterThan(20)
+  })
+
+  test("a proof block cut mid-answer is shown as text, not as a provider-error", () => {
+    // A long answer can be cut before the contract's closing quote. The work is
+    // already done at that point: losing the text would turn a successful turn
+    // into an error for the caller.
+    const partial = '{"type":"text","text":"### Proof\\nbatch 11 passed\\n### Pro'
+    const { events } = replay([raw(partial), { type: "done", stopReason: "end_turn" }], withTools("read"))
+    expect(types(events)).toEqual([
+      "step-start",
+      "text-start",
+      "text-delta",
+      "text-end",
+      "step-finish",
+      "finish",
+    ])
+    expect(first(events, "text-delta").text).toBe("### Proof\nbatch 11 passed\n### Pro")
+    expect(indexOfType(events, "provider-error")).toBe(-1)
   })
 
   test("an object escaped in a ``` block stays readable", () => {
