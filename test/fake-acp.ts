@@ -107,13 +107,23 @@ const SLOW_MS = positiveInt("FAKE_SLOW_MS")
  * not answering in the requested format at all, burying it in a markdown block,
  * proposing a tool that does not exist, or getting the `type` wrong.
  */
-type OutputMode = "contract" | "raw" | "fenced" | "hallucinated" | "bad-type"
+type OutputMode = "contract" | "raw" | "raw-then-contract" | "fenced" | "hallucinated" | "bad-type"
 
 const OUTPUT_MODE = ((): OutputMode => {
   const raw = process.env["FAKE_OUTPUT"]
-  if (raw === "raw" || raw === "fenced" || raw === "hallucinated" || raw === "bad-type") return raw
+  if (
+    raw === "raw" ||
+    raw === "raw-then-contract" ||
+    raw === "fenced" ||
+    raw === "hallucinated" ||
+    raw === "bad-type"
+  )
+    return raw
   return "contract"
 })()
+
+/** Prompts answered so far: only `raw-then-contract` reads it. */
+let promptsSeen = 0
 
 /** The contract's JSON, possibly deformed according to `FAKE_OUTPUT`. */
 const answer = (text: string): string => {
@@ -121,6 +131,9 @@ const answer = (text: string): string => {
   switch (OUTPUT_MODE) {
     case "raw":
       return text
+    case "raw-then-contract":
+      // First prompt raw (the failure to heal), every later prompt honest.
+      return promptsSeen > 1 ? contract : text
     case "fenced":
       return `Here is my answer:\n\`\`\`json\n${contract}\n\`\`\`\n`
     case "hallucinated":
@@ -472,6 +485,7 @@ class FakeAgent {
     if (promptFile !== undefined) {
       appendFileSync(promptFile, `${PROMPT_SEPARATOR}\n${promptText(params)}\n`)
     }
+    promptsSeen += 1
     const text = userText(promptText(params))
     const notify = (update: acp.SessionUpdate): Promise<void> =>
       cx.notify(acp.methods.client.session.update, { sessionId: params.sessionId, update })

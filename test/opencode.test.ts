@@ -1221,6 +1221,25 @@ describe("end to end: the real route against the ACP agent", () => {
     expect(outcome.failure.message).toContain("hello")
   })
 
+  test("a contract parse failure is retried once on the same session and can recover", async () => {
+    // `FAKE_OUTPUT=raw-then-contract`: the first answer ignores the contract,
+    // the corrective re-prompt is answered honestly. The turn must complete
+    // on the second answer instead of failing as provider-error - and the
+    // raw first answer must never reach the transcript.
+    const settings = fakeSettings({ FAKE_OUTPUT: "raw-then-contract" })
+    const languageModel = model("gpt-5.6-terra", settings)
+    const request = buildRequest(languageModel, "PING")
+    const events = await runTurn(settings, "gpt-5.6-terra", request)
+    const text = events
+      .filter((e) => e.type === "text-delta")
+      .map((e) => e.text)
+      .join("")
+    // The corrective prompt's last user message names no keyword, so the fake
+    // takes its echo branch: the accepted contract answer is that echo.
+    expect(text).toStartWith("ACK:")
+    expect(first(events, "finish").reason).toBe("stop")
+  })
+
   test("a hallucinated tool fails naming the transmitted catalogue", async () => {
     // `FAKE_OUTPUT=hallucinated`: the agent proposes a tool that does not exist.
     // The message must name the tool **and** the accepted names, otherwise the

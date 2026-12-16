@@ -47,7 +47,9 @@ import type {
   AcpSession,
   NormalizedMessage,
   NormalizedRequest,
+  NormalizedTool,
 } from "../core/types.js"
+import { parseAgentOutput } from "../core/parse.js"
 import { allowAllPermissions, denyAllPermissions } from "../core/types.js"
 import { PROVIDER_ID } from "../core/publish.js"
 import { SessionPool } from "../core/session-pool.js"
@@ -655,6 +657,95 @@ const prepare = (input: TransportPrepareInput): Effect.Effect<AcpPrepared, AIErr
 }
 
 /**
+ * One prompt, plus **one** corrective re-prompt when the answer fails the
+ * output contract.
+ *
+ * Note: the `text` events are withheld until `done` and replayed as one.
+ * The reducer buffers them anyway and emits nothing before `done`, so nothing
+ * user-visible changes - except that a failed first attempt never reaches the
+ * reducer, and its buffer cannot be glued to the corrective answer's.
+ *
+ * Note: **one** retry, on the same session, guarded by the same conditions the
+ * reducer would fail on: a `parseAgentOutput` failure over a non-empty
+ * buffer, no earlier `error` event, and no abort. A second failure falls
+ * through untouched: the reducer reports it exactly as before.
+ *
+ * Note: each attempt is **drained** (`next()` past its `done`) before the
+ * next starts. Breaking out of the generator instead would run its
+ * abandonment path - `session/cancel` after a completed turn - and a second
+ * `prompt()` would trip the one-turn-at-a-time guard. The wrapper's own
+ * `finally` returns the live attempt, so consumer abandonment still cancels
+ * the agent exactly as a bare `session.prompt` did.
+ *
+ * `onRetry` poisons the session: the agent's memory now holds an exchange
+ * the host transcript does not, so a `reuse` session must not be resumed.
+ */
+const promptWithContractRetry = async function* (
+  session: AcpSession,
+  request: NormalizedRequest,
+  catalog: readonly NormalizedTool[],
+  signal: AbortSignal,
+  onRetry: () => void,
+): AsyncGenerator<AcpEvent> {
+  let buffer = ""
+  let failed = false
+  let retried = false
+  let attempt = session.prompt(request, { signal })[Symbol.asyncIterator]()
+  try {
+    for (;;) {
+      const next = await attempt.next()
+      if (next.done === true) return
+      const event = next.value
+      if (event.type === "text") {
+        buffer += event.text
+        continue
+      }
+      if (event.type === "error") {
+        failed = true
+        yield event
+        continue
+      }
+      if (event.type === "done") {
+        const parsed = buffer.trim() === "" ? undefined : parseAgentOutput(buffer, catalog)
+        if (parsed !== undefined && !parsed.ok && !retried && !failed && !signal.aborted) {
+          // Drain the finished attempt before re-prompting: its `finally`
+          // disarms the one-turn guard on the nominal path (no cancel).
+          await attempt.next()
+          retried = true
+          onRetry()
+          buffer = ""
+          attempt = session.prompt(
+            {
+              system: [],
+              tools: request.tools,
+              messages: [
+                {
+                  role: "user",
+                  text:
+                    `Your previous answer did not follow the output contract: ${parsed.error.message} ` +
+                    "Answer again, using only the contract JSON object, with no text around it.",
+                },
+              ],
+              resume: true,
+            },
+            { signal },
+          )[Symbol.asyncIterator]()
+          continue
+        }
+        if (buffer !== "") yield { type: "text", text: buffer }
+        yield event
+        // Drain before returning, for the same reason as above.
+        await attempt.next()
+        return
+      }
+      yield event
+    }
+  } finally {
+    await attempt.return?.(undefined)
+  }
+}
+
+/**
  * `execute`: one `Scope` per request, one ACP session per conversation (`reuse`
  * mode) or per request (`fresh` mode).
  *
@@ -704,7 +795,9 @@ const execute = (
       // cancellation paths (stream interruption, signal armed by the Scope)
       // converge on the same `session/cancel`, and the agent is stopped even if
       // the generator remains suspended in `nextUpdate()`.
-      turn.session.prompt(request, { signal: cancellation.signal }),
+      promptWithContractRetry(turn.session, request, request.tools, cancellation.signal, () =>
+        turn.poison(),
+      ),
       // An exception from the generator becomes a stream failure: an `AIError`
       // naming the command is better than a frame aborted in silence.
       (error: unknown) => toFrameError(error, settings),
