@@ -173,8 +173,10 @@ describe("cancelling a slow turn, through the real route", () => {
 
   test("a cancelled turn does not render the agent unusable", async () => {
     // Note: a cancellation must not only be fast, it must be **clean**. A
-    // session or an agent poisoned by the cancellation would make every
-    // following turn fail, which is worse than an uncancelled turn.
+    // session poisoned by the cancellation would make every following turn
+    // fail, which is worse than an uncancelled turn. The agent **process**
+    // does not survive a cancel (issue #4): the provider stays usable
+    // because the next turn respawns a fresh agent.
     const directory = await temporaryDirectory("reuse")
     const cancelFile = join(directory, "cancels.log")
     // 1500 ms of latency: enough for the interruption to be **measurable**
@@ -228,8 +230,10 @@ describe("cancelling a slow turn, through the real route", () => {
     const directory = await temporaryDirectory("ignore-cancel")
     const cancelFile = join(directory, "cancels.log")
     const pidFile = join(directory, "pid")
+    // 8 s, not 60 s: the follow-up PING turn below also pays the fake's
+    // latency, while 8 s is still far beyond the abort-settle bound.
     const settings = settingsOf({
-      FAKE_SLOW_MS: "60000",
+      FAKE_SLOW_MS: "8000",
       FAKE_IGNORE_CANCEL: "1",
       FAKE_CANCEL_FILE: cancelFile,
       FAKE_PID_FILE: pidFile,

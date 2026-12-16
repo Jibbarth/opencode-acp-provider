@@ -139,23 +139,45 @@ const asAgentError = (error: unknown, label: string): AcpAgentError => {
 }
 
 /**
- * Terminates the subprocess: `SIGTERM`, bounded wait, then `SIGKILL`.
- * Idempotent, and a no-op if the spawn failed (no `pid`) or the process is
- * already dead.
+ * Terminates the subprocess: `SIGTERM`, a bounded wait for the actual
+ * `exit`, then `SIGKILL` and another bounded wait. Resolves `true` only
+ * when the exit was **observed** (`exitCode`/`signalCode` set) - never on
+ * a timeout - so "terminated" cannot be reported for a child still alive.
+ * A no-op success if the spawn failed (no `pid`) or the process is already
+ * dead: there is nothing left to prove.
  */
-const terminate = async (child: ReturnType<typeof spawn>): Promise<void> => {
-  // Spawn impossible (non-existent command): `pid` is `undefined` and there is
-  // nothing to kill. Same if the process already exited - waiting 2 s for a
-  // `close` already emitted would gain nothing.
-  if (child.pid === undefined) return
-  if (child.exitCode !== null || child.signalCode !== null) return
+const terminate = async (child: ReturnType<typeof spawn>): Promise<boolean> => {
+  if (child.pid === undefined) return true
+  const exited = (): boolean => child.exitCode !== null || child.signalCode !== null
+  if (exited()) return true
+  // `exit` is the proof Node reaped the child; `close` is awaited too
+  // because a failed spawn can emit it without `exit`.
+  const gone = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve())
+    child.once("close", () => resolve())
+  })
+  const waitGone = async (ms: number): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      gone,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms)
+      }),
+    ])
+    if (timer !== undefined) clearTimeout(timer)
+    return exited()
+  }
   child.kill("SIGTERM")
-  await Promise.race([
-    new Promise<void>((resolve) => child.once("close", () => resolve())),
-    new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-  ])
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+  if (await waitGone(2_000)) return true
+  child.kill("SIGKILL")
+  return waitGone(2_000)
 }
+
+/** Sentinel resolving the per-turn abort wake-up raced against `nextUpdate()`. */
+const ABORTED = Symbol("turn aborted")
+
+/** How long an aborted turn lets a cooperative agent settle before the kill. */
+const ABORT_SETTLE_GRACE_MS = 1_000
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Translating ACP notifications into `AcpEvent`
@@ -300,6 +322,7 @@ const createSession = (
   session: acp.ActiveSession,
   permissionSinks: Map<string, PermissionSink>,
   isDead: () => boolean,
+  stopChild: () => Promise<boolean>,
   stderrTailOf: () => string,
 ): AcpSession => {
   // `configOptions` evolve over the session's life, so the **last raw capture**
@@ -396,21 +419,11 @@ const createSession = (
           pending.push(event)
         })
 
-        /** `session/cancel` is a notification: it cannot be awaited here. */
-        const sendCancel = (): void => {
-          void connection.agent
-            .notify(acp.methods.agent.session.cancel, { sessionId: session.sessionId })
-            .catch(() => undefined)
-        }
-        const onAbort = (): void => {
-          sendCancel()
-        }
-        if (signal?.aborted === true) onAbort()
-        else signal?.addEventListener("abort", onAbort, { once: true })
-
         // `prompt()` resolves with the same completion as the `stop` message.
         // `settled` is **never** rejected (both branches convert), so it is an
-        // orphan-rejection guard, not a wait.
+        // orphan-rejection guard, not a wait. It is created **before** the
+        // abort listener is armed, so a pre-aborted signal can never observe
+        // it uninitialised.
         const pendingPrompt = session.prompt(renderRequest(request))
         const settled = pendingPrompt.then(
           () => undefined,
@@ -418,9 +431,82 @@ const createSession = (
         )
 
         let completed = false
+        let aborted = false
+        let wakeAborted: () => void = () => undefined
+        const abortWoken = new Promise<typeof ABORTED>((resolve) => {
+          wakeAborted = () => resolve(ABORTED)
+        })
+
+        /** `session/cancel` is a notification: it cannot be awaited here. */
+        const sendCancel = (): void => {
+          void connection.agent
+            .notify(acp.methods.agent.session.cancel, { sessionId: session.sessionId })
+            .catch(() => undefined)
+        }
+
+        // The one stop sequence for this turn, shared by the signal, the
+        // catch path and consumer abandonment: `session/cancel` first, a
+        // bounded grace for a cooperative agent to settle its prompt (which
+        // is also the proof the cancel was received), then termination of
+        // the child - unconditionally, and awaited to the observed exit.
+        let aborting: Promise<boolean> | undefined
+        const abortTurn = (): Promise<boolean> =>
+          (aborting ??= (async (): Promise<boolean> => {
+            sendCancel()
+            let timer: ReturnType<typeof setTimeout> | undefined
+            await Promise.race([
+              settled,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, ABORT_SETTLE_GRACE_MS)
+              }),
+            ])
+            if (timer !== undefined) clearTimeout(timer)
+            return stopChild()
+          })())
+
+        const onAbort = (): void => {
+          // An abort landing after `done` was yielded is too late to matter:
+          // the turn already ended nominally, so it must not kill the agent.
+          if (completed || aborted) return
+          aborted = true
+          // Started eagerly: the child dies even if the consumer never reads
+          // or returns this generator again.
+          void abortTurn()
+          wakeAborted()
+        }
+        if (signal?.aborted === true) onAbort()
+        else signal?.addEventListener("abort", onAbort, { once: true })
+
+        // Ends an aborted turn: `done: cancelled` only **after** `abortTurn`
+        // observed the child's exit, and no `error` event for the kill
+        // itself (see the catch) - except when the child could not be
+        // terminated at all, which must not be reported as terminated.
+        const finishAborted = async function* (): AsyncGenerator<AcpEvent> {
+          const gone = await abortTurn()
+          if (!gone) {
+            yield {
+              type: "error",
+              message: `session ${session.sessionId}: cancel could not terminate the agent process`,
+            }
+          }
+          completed = true
+          yield { type: "done", stopReason: "cancelled" }
+        }
         try {
           for (;;) {
-            const message = await session.nextUpdate()
+            const nextUpdate = session.nextUpdate()
+            // The loser of the race must not reject unhandled when the abort
+            // (or the kill it triggers) settles the connection first.
+            void nextUpdate.catch(() => undefined)
+            const message = await Promise.race([nextUpdate, abortWoken])
+            if (message === ABORTED || aborted) {
+              // Permissions decided before the abort are drained, then the
+              // turn ends: once aborted they must not re-block the exit, and
+              // anything arriving later finds no sink and is dropped.
+              for (const event of pending.splice(0)) yield event
+              yield* finishAborted()
+              return
+            }
             // Permissions requested while waiting arrive here.
             for (const event of pending.splice(0)) yield event
 
@@ -443,6 +529,13 @@ const createSession = (
             for (const event of updateToEvents(update)) yield event
           }
         } catch (error) {
+          if (aborted) {
+            // The rejection is our own kill closing the connection, not a
+            // failure: suppress it, so a cancelled turn is never reported
+            // as a provider error. `finishAborted` still awaits the exit.
+            yield* finishAborted()
+            return
+          }
           // Note: a death is reported as one. The SDK raises a bare "ACP connection
           // closed" when a connection drops - it never saw a process, so it cannot
           // tell a crash from a refusal. Here the process is visible, and the
@@ -470,17 +563,19 @@ const createSession = (
           turnInFlight = false
           signal?.removeEventListener("abort", onAbort)
           permissionSinks.delete(session.sessionId)
-          if (completed) {
+          if (completed && !aborted) {
             // Nominal path: the turn is over and `settled` already resolved. It
             // is awaited so nothing is ever left dangling.
             await settled
           } else {
-            // The consumer abandoned (break / return / throw), possibly
-            // **without** having supplied an `AbortSignal`. Awaiting `settled`
-            // here could block the next tick for up to 80 s. The turn is
-            // cancelled instead and control returns immediately; `settled` never
-            // rejects, so no rejection can become an orphan.
-            sendCancel()
+            // Abort, or consumer abandonment (break / return / throw) possibly
+            // **without** an `AbortSignal`: the same unconditional stop -
+            // `session/cancel`, bounded settle grace, terminate the child -
+            // awaited to the observed exit, so this generator completes only
+            // once the process is gone. `settled` is never awaited here
+            // (the grace inside `abortTurn` bounds it), and it never rejects,
+            // so no rejection can become an orphan.
+            await abortTurn()
           }
         }
       },
@@ -596,10 +691,19 @@ export const createAcpAgent = async (options: AcpAgentOptions): Promise<AcpAgent
 
   let connection: acp.ClientConnection | undefined
   let terminated = false
+  let terminating = false
+  let stopping: Promise<boolean> | undefined
+  // The one termination of this child, shared by `close()`, the
+  // initialise-failure path and every turn abort: concurrent callers await
+  // the same exit proof instead of racing their own signals.
+  const stopChild = (): Promise<boolean> => {
+    terminating = true
+    return (stopping ??= terminate(child))
+  }
   const shutdown = async (): Promise<void> => {
     if (terminated) return
     terminated = true
-    await terminate(child)
+    await stopChild()
   }
 
   // The "the agent is dead" guard, single and genuinely reachable. The first of
@@ -729,6 +833,7 @@ export const createAcpAgent = async (options: AcpAgentOptions): Promise<AcpAgent
    * pending request, so `aborted` is already `true` when the catch runs.
    */
   const isDead = (): boolean =>
+    terminating ||
     closed ||
     connection?.signal.aborted === true ||
     child.exitCode !== null ||
@@ -745,7 +850,7 @@ export const createAcpAgent = async (options: AcpAgentOptions): Promise<AcpAgent
     const active = await connection.agent
       .buildSession(openOptions.cwd ?? options.cwd ?? process.cwd())
       .start()
-    return createSession(connection, active, permissionSinks, isDead, tailOf)
+    return createSession(connection, active, permissionSinks, isDead, stopChild, tailOf)
   }
 
   // The inventory lives in the `session/new` response: a throwaway session is

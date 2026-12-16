@@ -683,12 +683,14 @@ const promptWithContractRetry = async function* (
   session: AcpSession,
   request: NormalizedRequest,
   catalog: readonly NormalizedTool[],
-  signal: AbortSignal,
+  cancellation: AbortController,
   onRetry: () => void,
 ): AsyncGenerator<AcpEvent> {
+  const signal = cancellation.signal
   let buffer = ""
   let failed = false
   let retried = false
+  let sawDone = false
   let attempt = session.prompt(request, { signal })[Symbol.asyncIterator]()
   try {
     for (;;) {
@@ -705,12 +707,16 @@ const promptWithContractRetry = async function* (
         continue
       }
       if (event.type === "done") {
+        sawDone = true
         const parsed = buffer.trim() === "" ? undefined : parseAgentOutput(buffer, catalog)
         if (parsed !== undefined && !parsed.ok && !retried && !failed && !signal.aborted) {
           // Drain the finished attempt before re-prompting: its `finally`
           // disarms the one-turn guard on the nominal path (no cancel).
           await attempt.next()
+          // The abort may have landed during the drain: never re-prompt then.
+          if (signal.aborted) return
           retried = true
+          sawDone = false
           onRetry()
           buffer = ""
           attempt = session.prompt(
@@ -740,6 +746,13 @@ const promptWithContractRetry = async function* (
       yield event
     }
   } finally {
+    // Abort **before** awaiting `return()`: an inner generator parked in
+    // `nextUpdate()` can only run its own `finally` once the signal wakes
+    // it, and that `finally` now awaits the child's observed exit - so
+    // awaiting `return()` here is bounded and is what makes the frame
+    // stream end only after the process is gone. A turn that already
+    // reached `done` keeps the nominal path (no cancel, no kill).
+    if (!sawDone) cancellation.abort()
     await attempt.return?.(undefined)
   }
 }
@@ -767,6 +780,24 @@ const execute = (
     // returns a `TurnSession`, and nothing after it knows (nor should know) which
     // mode produced the session. It also applies the model and the effort, both
     // part of the retryable phase.
+    // Registered **before** `beginTurnRecovering`, so it runs **last** at
+    // Scope close (reverse order): after cancellation, poisoning and the
+    // session release. If this turn's agent died - crash, or the abort
+    // terminating it - evict it and its pool, so the next turn spawns a
+    // fresh process instead of acquiring the corpse. By construction the
+    // child exit has already been observed by then (the generator awaits
+    // it), so `dead` is settled, not racy.
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        try {
+          if (await agentIsDead(settings)) await evictAgent(settings)
+        } catch {
+          // Eviction is cache hygiene: a failure here must never mask the
+          // turn's own outcome. The next turn's recovery path still sees a
+          // dead agent and replaces it.
+        }
+      }),
+    )
     const turn = yield* beginTurnRecovering(settings, prepared, true)
     // Registered **after** `beginTurn`: a `Scope`'s finalisers run in reverse
     // order, so cancellation fires before the release - and the poisoning before
@@ -794,7 +825,7 @@ const execute = (
       // cancellation paths (stream interruption, signal armed by the Scope)
       // converge on the same `session/cancel`, and the agent is stopped even if
       // the generator remains suspended in `nextUpdate()`.
-      promptWithContractRetry(turn.session, request, request.tools, cancellation.signal, () =>
+      promptWithContractRetry(turn.session, request, request.tools, cancellation, () =>
         turn.poison(),
       ),
       // An exception from the generator becomes a stream failure: an `AIError`
