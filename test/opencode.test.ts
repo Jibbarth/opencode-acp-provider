@@ -1249,6 +1249,109 @@ describe("end to end: the real route against the ACP agent", () => {
     expect(first(events, "finish").reason).toBe("stop")
   })
 
+  test("long transcript: a healed contract miss keeps the brief, prior tool proposals, and unique ordered ids", async () => {
+    // The long-turn incident shape: many synthesised calls already in the
+    // transcript, a mid-turn contract miss, one corrective retry, then a
+    // model switch. The replayed history must never lose the brief, drop
+    // the failed attempt's tool proposal, or mint a colliding id - any of
+    // those leaves a long-running seat re-reading a history that is not
+    // its own.
+    const directory = await mkdtemp(join(tmpdir(), "acp-long-"))
+    try {
+      const promptFile = join(directory, "prompts.txt")
+      const settings = fakeSettings({
+        FAKE_OUTPUT: "raw-then-contract",
+        FAKE_PROMPT_FILE: promptFile,
+      })
+      const readTool = ToolEntry.make({
+        name: "read",
+        description: "Reads a project file",
+        inputSchema: {
+          type: "object",
+          properties: { filePath: { type: "string" } },
+          required: ["filePath"],
+        },
+      })
+      // Twelve synthesised calls (acp-call-0..11), each with its result, so
+      // the counter must seed at 12 - the old per-request counter restarted
+      // at 0 and collided with every one of them.
+      const history = Array.from({ length: 12 }, (_, i) => i).flatMap((i) => [
+        Message.assistant([
+          ToolCallPart.make({ id: `acp-call-${i}`, name: "read", input: { filePath: `f${i}.md` } }),
+        ]),
+        Message.tool(
+          ToolResultPart.make({
+            id: `acp-call-${i}`,
+            name: "read",
+            result: { type: "content", value: [{ type: "text", text: `# F${i}` }] },
+          }),
+        ),
+      ])
+      const longRequest = (languageModel: LanguageModel, lastUser: string, extra: readonly Message[]) =>
+        ai.request({
+          model: languageModel,
+          system: [SystemPart.make("BRIEF-SYSTEM: stay on the assigned lane")],
+          tools: [readTool],
+          messages: [Message.user("BRIEF-MARKER: stay on the assigned lane"), ...history, ...extra, Message.user(lastUser)],
+          maxTokens: 512,
+        })
+
+      // Turn 1: `TOOL` takes the ACP tool-event branch, so attempt 1 emits a
+      // tool proposal live, then its text answer misses the contract (raw).
+      // The corrective retry answers with a contract tool proposal.
+      const events = await runTurn(
+        settings,
+        "gpt-5.6-terra",
+        longRequest(model("gpt-5.6-terra", settings), "TOOL", []),
+      )
+      const ids = events.filter((e) => e.type === "tool-call").map((e) => e.id)
+      // (b) The failed attempt's tool proposal survives the retry - it was
+      // streamed before the miss and cannot be retracted.
+      expect(ids).toContain("call-tool-1")
+      // (a) The healed attempt's synthesised id continues above the whole
+      // transcript: unique, and ordered after every prior id. (13, not 12:
+      // the counter also advances on the ACP tool event above.)
+      expect(ids).toEqual(["call-tool-1", "acp-call-13"])
+      expect(new Set(ids).size).toBe(ids.length)
+      expect(first(events, "finish").reason).toBe("tool-calls")
+
+      // The brief and the full prior history were replayed to the agent, in
+      // order, on the turn that then missed the contract.
+      const prompts = (await readFile(promptFile, "utf8"))
+        .split("-----8<-- PROMPT RECEIVED --8<-----")
+        .slice(1)
+      expect(prompts.length).toBeGreaterThanOrEqual(2)
+      const replayed = prompts[0] ?? ""
+      expect(replayed).toContain("BRIEF-MARKER")
+      // Tool-call ids are not rendered into the prompt (tool proposals render
+      // as "Tool call read : {...}"), so replay order is asserted on the
+      // tool-result markers, which are.
+      const at = (needle: string): number => replayed.indexOf(needle)
+      expect(at("# F0")).toBeGreaterThanOrEqual(0)
+      expect(at("# F0")).toBeLessThan(at("# F11"))
+      expect(at("# F11")).toBeLessThan(at("TOOL"))
+
+      // Turn 2, after a model switch in place: the transcript now also
+      // carries acp-call-13, so the next synthesised id is acp-call-14.
+      const switched = longRequest(model("claude-sonnet-5", settings), "TOOL_PROPOSAL", [
+        Message.assistant([
+          ToolCallPart.make({ id: "acp-call-13", name: "read", input: { filePath: "README.md" } }),
+        ]),
+        Message.tool(
+          ToolResultPart.make({
+            id: "acp-call-13",
+            name: "read",
+            result: { type: "content", value: [{ type: "text", text: "# README" }] },
+          }),
+        ),
+      ])
+      const afterSwitch = await runTurn(settings, "claude-sonnet-5", switched)
+      expect(afterSwitch.filter((e) => e.type === "tool-call").map((e) => e.id)).toEqual(["acp-call-14"])
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   test("a hallucinated tool fails naming the transmitted catalogue", async () => {
     // `FAKE_OUTPUT=hallucinated`: the agent proposes a tool that does not exist.
     // The message must name the tool **and** the accepted names, otherwise the

@@ -532,6 +532,16 @@ class FakeAgent {
       const verdict =
         selected === "allow-once" ? "ALLOWED" : selected === "reject-once" ? "DENIED" : "CANCELLED"
       await notify(chunk(answer(verdict)))
+    } else if (
+      OUTPUT_MODE === "raw-then-contract" &&
+      promptsSeen > 1 &&
+      text.includes("did not follow the output contract") &&
+      text.includes("TOOL_OK")
+    ) {
+      // The connector's corrective re-prompt: answer with an honest tool
+      // proposal, so a test can watch the synthesised id minting continue
+      // from the transcript after a healed contract miss.
+      await notify(chunk(answerTool("read", { filePath: "README.md" })))
     } else if (text.includes("TOOL_PROPOSAL")) {
       // Note: the core path. The agent **proposes** an OpenCode tool and
       // executes nothing itself. It is ordinary text on the ACP side - the
