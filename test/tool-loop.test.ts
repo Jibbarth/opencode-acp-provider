@@ -25,8 +25,17 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { fileURLToPath } from "node:url"
 
 import { Effect, Result, Stream } from "effect"
-import { ai, type LLMRequest, Message, SystemPart, ToolCallPart, ToolEntry, ToolResultPart } from "@opencode/ai/effect"
-import type { LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import { AI, ai, type LLMRequest, Message, SystemPart, ToolCallPart, ToolEntry, ToolResultPart } from "@opencode/ai/effect"
+import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
+
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
 
 import {
   canonicalArguments,
@@ -40,7 +49,6 @@ import { DEFAULT_MAX_TRACKED, ToolLoopMemory, toolLoop } from "../src/adapters/t
 import { initialState, reduce } from "../src/adapters/opencode-protocol.js"
 import type { ReducerEvent, ReducerState } from "../src/adapters/opencode-protocol.js"
 import { closeCachedAgents } from "../src/adapters/opencode-transport.js"
-import type { AcpPrepared } from "../src/adapters/opencode-transport.js"
 import type { AcpEvent } from "../src/core/types.js"
 import { model } from "../src/index.js"
 import { parseSettings } from "../src/settings.js"
@@ -472,23 +480,17 @@ const fakeSettings = (): AcpProviderSettings => {
   return parsed.value
 }
 
-/** A `TransportRuntime` that is never called: the ACP transport does no HTTP. */
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
-/** Runs an end-to-end turn and returns its `LLMEvent`s. */
+/** Runs an end-to-end turn and returns its `StreamEvent`s. */
 const runTurn = async (
-  settings: AcpProviderSettings,
-  modelID: string,
+  _settings: AcpProviderSettings,
+  _modelID: string,
   request: LLMRequest,
-): Promise<readonly LLMEvent[]> => {
-  const languageModel = model(modelID, settings)
-  const route = languageModel.route
+): Promise<readonly StreamEvent[]> => {
   const outcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const body = yield* route.body.from(request)
-        const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-        return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+        return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
       }),
     ).pipe(Effect.result),
   )

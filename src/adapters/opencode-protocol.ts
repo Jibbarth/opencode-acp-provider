@@ -39,9 +39,8 @@
  */
 
 import { Effect, Schema } from "effect"
-import { Protocol } from "@opencode/ai/route"
 import { AIError, ProviderInternalError, Usage } from "@opencode/ai/effect"
-import type { FinishReason, LLMEvent, LLMRequest } from "@opencode/ai/effect"
+import type { FinishReason, LLMRequest, StreamEvent } from "@opencode/ai/effect"
 
 import { parseAgentOutput } from "../core/parse.js"
 import type { AgentOutput } from "../core/parse.js"
@@ -57,6 +56,7 @@ import type {
 } from "../core/types.js"
 import { agentKey } from "../settings.js"
 import type { AcpProviderSettings } from "../settings.js"
+import { appendLog } from "./plugin-log.js"
 import { toolLoop } from "./tool-loop.js"
 
 /** The protocol's id, visible in `@opencode/ai` diagnostics. */
@@ -74,44 +74,8 @@ export interface AcpBody {
   readonly request: NormalizedRequest
 }
 
-const normalizedToolSchema = Schema.Struct({
-  name: Schema.String,
-  description: Schema.String,
-  schema: Schema.Unknown,
-  // Declared, otherwise the codec **strips** the key when decoding the body and
-  // the adapter would lose a namespaced tool's namespace - half of the name
-  // OpenCode's runtime indexes its registry under.
-  namespace: Schema.optional(Schema.String),
-})
-
-const normalizedMessageSchema = Schema.Union([
-  Schema.Struct({ role: Schema.Literal("user"), text: Schema.String }),
-  Schema.Struct({ role: Schema.Literal("assistant"), text: Schema.String }),
-  Schema.Struct({
-    role: Schema.Literal("tool"),
-    id: Schema.String,
-    name: Schema.String,
-    output: Schema.String,
-  }),
-])
-
-/**
- * The body schema.
- *
- * Note: a tool result is very often a JSON object, so its schema is `unknown`
- * rather than a string. Constraining it to a string would make `compileRequest`
- * fail on the first file read, before the agent is even spawned.
- */
-const bodySchema: Schema.Codec<AcpBody, unknown> = Schema.Struct({
-  model: Schema.String,
-  request: Schema.Struct({
-    system: Schema.Array(Schema.String),
-    tools: Schema.Array(normalizedToolSchema),
-    messages: Schema.Array(normalizedMessageSchema),
-    maxOutputTokens: Schema.optional(Schema.Number),
-    thinkingLevel: Schema.optional(Schema.String),
-  }),
-})
+// Note: no body schema. @opencode/ai 2.5 protocols carry no body codec; the
+// transport's `prepare` receives the `AcpBody` object `body.from` built.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Frame envelope
@@ -200,7 +164,7 @@ const acpEventSchema = Schema.Union([
  * `Schema.decodeUnknownEffect`, and a `Schema.fromJsonString` is the only way to
  * obtain a `Codec<Event, string>` with the public `Protocol` API.
  */
-const frameSchema: Schema.Codec<AcpFrame, string> = Protocol.jsonEvent(
+const frameSchema: Schema.Codec<AcpFrame, string> = Schema.fromJsonString(
   Schema.Struct({ ev: acpEventSchema }),
 )
 
@@ -250,7 +214,7 @@ export interface ReducerState {
    * is the only way to test "the agent proposed a tool when none was available".
    */
   readonly catalog: readonly NormalizedTool[]
-  /** Emitted tool call counter, for unique `tool-call` ids. */
+  /** Synthesised tool-call counter, seeded by `initialStateFor` above the transcript's ids. */
   readonly calls: number
   /** Ids of tool calls **already emitted** - once per id. */
   readonly tools: ReadonlySet<string>
@@ -293,7 +257,7 @@ export interface ReducerState {
 }
 
 /** Internal error marker, converted to an AIError at the protocol boundary. */
-export type ReducerEvent = LLMEvent | { readonly type: "provider-error"; readonly message: string }
+export type ReducerEvent = StreamEvent | { readonly type: "provider-error"; readonly message: string }
 
 /** The result of one reduction step. */
 export interface Reduction {
@@ -510,7 +474,7 @@ const refuseRepeat = (state: ReducerState, name: string, input: unknown): Reduct
   return {
     state: { ...state, stepFinished: true, terminal: true },
     events: [
-      { type: "step-finish", index: state.step, reason: { normalized: "error" } },
+      { type: "step-finish", index: state.step, reason: "error" },
       { type: "provider-error", message: loopMessage(decision.verdict) },
     ],
   }
@@ -528,9 +492,11 @@ const refuseRepeat = (state: ReducerState, name: string, input: unknown): Reduct
  * the agent had already done the work - it only **proposed** it.
  *
  * Note: the `tool-call` id is synthesised here, the only place in the project
- * that dares to. It comes from the `buffer`, not from the transcript, so it
- * cannot collide with an id in `request.messages`, and `fromRequest` echoes it
- * back verbatim on the next turn.
+ * that dares to. `state.calls` is seeded above every `acp-call-N` already in
+ * the transcript (see `initialStateFor`), so ids stay unique across turns of
+ * a session - a fresh counter per request would re-emit `acp-call-0` every
+ * turn and the host would reject the replayed history. `fromRequest` echoes
+ * each id back verbatim on the next turn.
  *
  * Note: the catalogue's `namespace` is **re-read** here rather than transmitted
  * by the agent: the agent only knows the flat name, and our catalogue is what
@@ -701,7 +667,7 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
     case "error": {
       ensureStep()
       closeReasoning()
-      events.push({ type: "step-finish", index: next.step, reason: { normalized: "error" } })
+      events.push({ type: "step-finish", index: next.step, reason: "error" })
       // The protocol converts this marker to an AIError carrying the message.
       events.push({ type: "provider-error", message: event.message })
       return { state: { ...next, stepFinished: true, terminal: true }, events }
@@ -723,7 +689,7 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
         next.buffer.trim() === "" ? undefined : parseAgentOutput(next.buffer, next.catalog)
       if (parsed !== undefined && !parsed.ok) {
         // The protocol turns this marker into a stream failure, not a finish.
-        events.push({ type: "step-finish", index: next.step, reason: { normalized: "error" } })
+        events.push({ type: "step-finish", index: next.step, reason: "error" })
         events.push({ type: "provider-error", message: parsed.error.message })
         return { state: { ...next, stepFinished: true, terminal: true }, events }
       }
@@ -737,7 +703,7 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
       // they are not emitted: the turn is over, with the message the user needs.
       if (next.terminal) return { state: next, events }
 
-      const reason = { normalized: finishReasonOf(next, event.stopReason) } as const
+      const reason = finishReasonOf(next, event.stopReason)
       events.push({
         type: "step-finish",
         index: next.step,
@@ -793,7 +759,7 @@ export const halt = (state: ReducerState): Reduction => {
   // Same as in `done`: a refusal emitted its own terminator, and a second one
   // would be refused by the core.
   if (next.terminal) return { state: next, events }
-  const reason = { normalized: haltReason(next) } as const
+  const reason = haltReason(next)
   const usage = next.usage
   events.push({
     type: "step-finish",
@@ -895,6 +861,27 @@ interface Textual {
 }
 
 /**
+ * First free synthesised tool-call index for this request.
+ *
+ * Note: seeded from the transcript, never from a process-global counter: the
+ * reducer stays a pure function of `(state, event)`, and a host retry of the
+ * same turn (history unchanged) re-derives the same id instead of inventing a
+ * second call. Only ids this module synthesised are counted; ids minted by
+ * the host or an ACP agent cannot collide with the `acp-call-` prefix.
+ */
+const nextSynthesisedCall = (request: LLMRequest): number => {
+  let next = 0
+  for (const message of request.messages) {
+    for (const part of message.content) {
+      if (part.type !== "tool-call" && part.type !== "tool-result") continue
+      const match = /^acp-call-(\d+)$/.exec(part.id)
+      if (match !== null) next = Math.max(next, Number(match[1]) + 1)
+    }
+  }
+  return next
+}
+
+/**
  * A turn's initial state, catalogue included.
  *
  * Note: `Protocol.stream.initial` receives the resolved `LLMRequest`, the only
@@ -924,6 +911,7 @@ export const initialStateFor = (request: LLMRequest, settings: AcpProviderSettin
   )
   return {
     ...initialState,
+    calls: nextSynthesisedCall(request),
     catalog: flattenTools(request.tools),
     loopScope: scope,
     pending: toolLoop.arm(scope, carriesToolResult(request.messages)),
@@ -1027,36 +1015,58 @@ export const fromRequest = (
  * once and for all in `Route.make`. Since the route itself is rebuilt on every
  * call to `model()`, coherence is guaranteed by construction, not by convention.
  */
-export const makeProtocol = (settings: AcpProviderSettings): Protocol<
-  AcpBody,
-  string,
-  AcpFrame,
-  ReducerState
-> =>
-  Protocol.make({
+/**
+ * The protocol shape the 2.5 host executor drives.
+ *
+ * Note: `@opencode/ai` 2.5.1 does not export its `Protocol` type, so the shape
+ * is spelled out here - annotating `makeProtocol` with it keeps drift in our
+ * own `body.from`/`stream` a compile error. Drift in the SDK's own field
+ * names cannot be tracked this way; the end-to-end suite covers that.
+ */
+export interface AcpProtocol {
+  readonly id: string
+  readonly body: {
+    readonly from: (request: LLMRequest) => Effect.Effect<AcpBody, AIError>
+  }
+  readonly stream: {
+    readonly event: Schema.Codec<AcpFrame, string>
+    readonly initial: (request: LLMRequest) => ReducerState
+    readonly step: (
+      state: ReducerState,
+      event: AcpFrame,
+    ) => Effect.Effect<readonly [ReducerState, readonly StreamEvent[]], AIError>
+    readonly onHalt: (state: ReducerState) => Effect.Effect<readonly StreamEvent[], AIError>
+  }
+}
+
+export const makeProtocol = (settings: AcpProviderSettings): AcpProtocol => ({
     id: PROTOCOL_ID,
     body: {
-      schema: bodySchema,
-      from: (request) => fromRequest(request, settings),
+      from: (request: LLMRequest) => fromRequest(request, settings),
     },
     stream: {
       event: frameSchema,
-      initial: (request) => initialStateFor(request, settings),
-      step: (state, frame) => {
+      initial: (request: LLMRequest) => initialStateFor(request, settings),
+      step: (state: ReducerState, frame: AcpFrame) => {
         const { state: next, events } = reduce(state, frame.ev)
         return Effect.map(protocolEvents(events), (output) => [next, output] as const)
       },
       // The final flush: fills in the missing `step-finish` / `finish`.
-      onHalt: (state) => protocolEvents(halt(state).events),
+      onHalt: (state: ReducerState) => protocolEvents(halt(state).events),
     },
   })
 
 export class AcpResponseError extends Error {}
 
-const protocolEvents = (events: readonly ReducerEvent[]): Effect.Effect<readonly LLMEvent[], AIError> => {
-  const output: LLMEvent[] = []
+const protocolEvents = (events: readonly ReducerEvent[]): Effect.Effect<readonly StreamEvent[], AIError> => {
+  const output: StreamEvent[] = []
   for (const event of events) {
     if (event.type === "provider-error") {
+      // A provider-error aborts the turn with an empty assistant message; the
+      // only other record is OpenCode's wrapped cause. Log the real message
+      // here so the plugin's own log names the cause without the wrapper
+      // (observed 2026-12-15: three parse failures, all invisible here).
+      appendLog(`[acp-connector] provider-error: ${event.message}\n`)
       const cause = new AcpResponseError(event.message)
       return Effect.fail(new AIError({ reason: new ProviderInternalError({ message: event.message, cause }) }))
     }

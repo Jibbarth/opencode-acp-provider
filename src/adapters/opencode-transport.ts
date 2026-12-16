@@ -35,10 +35,8 @@
  */
 
 import { Effect, Scope, Stream } from "effect"
-import { Auth, Endpoint, Route } from "@opencode/ai/route"
-import type { Transport, TransportExecution, TransportRuntime } from "@opencode/ai/route"
-import { AIError, InvalidRequestError, ProviderID, ProviderInternalError } from "@opencode/ai/effect"
-import type { LLMRequest } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, ModelID, ProviderID, ProviderInternalError } from "@opencode/ai/effect"
+import type { LanguageModel, LLMRequest } from "@opencode/ai/effect"
 
 import { AcpAgentError, createAcpAgent } from "../acp/agent.js"
 import type {
@@ -48,7 +46,9 @@ import type {
   AcpSession,
   NormalizedMessage,
   NormalizedRequest,
+  NormalizedTool,
 } from "../core/types.js"
+import { parseAgentOutput } from "../core/parse.js"
 import { allowAllPermissions, denyAllPermissions } from "../core/types.js"
 import { PROVIDER_ID } from "../core/publish.js"
 import { SessionPool } from "../core/session-pool.js"
@@ -588,10 +588,21 @@ const turnCancellation = Effect.acquireRelease(
  * turn would fail with "Invalid acp/acp-stdio stream event" - a message
  * mentioning neither the tool nor the agent.
  */
-const toFrame = (event: AcpEvent): string =>
-  JSON.stringify(
-    event.type === "tool" ? { ev: { ...event, input: event.input ?? {} } } satisfies AcpFrame : { ev: event } satisfies AcpFrame,
-  )
+const toFrame = (event: AcpEvent): string => {
+  // JSON.stringify keeps null but drops undefined, and the frame schema's
+  // optional numbers/strings reject null. Producers coalesce, but an agent
+  // that reports null for an optional field must not abort the turn here too:
+  // strip null-valued keys from usage/permission events as a safety net.
+  const ev: AcpEvent =
+    event.type === "usage" && event.kind === "turn"
+      ? { ...event, ...(event.input == null ? { input: undefined } : {}), ...(event.output == null ? { output: undefined } : {}), ...(event.total == null ? { total: undefined } : {}), ...(event.reasoning == null ? { reasoning: undefined } : {}), ...(event.cacheRead == null ? { cacheRead: undefined } : {}), ...(event.cacheWrite == null ? { cacheWrite: undefined } : {}) }
+      : event.type === "permission" && event.selectedOptionId == null && "selectedOptionId" in event
+        ? { ...event, selectedOptionId: undefined }
+        : event.type === "tool"
+          ? { ...event, input: event.input ?? {} }
+          : event
+  return JSON.stringify({ ev } satisfies AcpFrame)
+}
 
 /**
  * Turns an exception of the ACP generator into an `AIError` (an aborted frame,
@@ -608,8 +619,26 @@ const toFrameError = (error: unknown, settings: AcpProviderSettings): AIError =>
 // The transport
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The transport shapes this file hands to the host executor.
+ *
+ * Note: `@opencode/ai` 2.5 does not export its `Transport` types publicly, so
+ * they are spelled out here structurally - `prepare` only reads `body`, and
+ * `execute` only returns `frames`. The executor reaches them through the raw
+ * api record `makeModel` builds (duck-typed, as the live shape always was).
+ */
+interface TransportPrepareInput {
+  readonly body: AcpBody
+}
+interface TransportExecution {
+  readonly frames: Stream.Stream<string, AIError>
+}
+interface TransportRuntime {
+  readonly http: unknown
+}
+
 /** `prepare`: the body already rendered by the protocol, validated before any spawn. */
-const prepare = (input: Transport.TransportPrepareInput<AcpBody>): Effect.Effect<AcpPrepared, AIError> => {
+const prepare = (input: TransportPrepareInput): Effect.Effect<AcpPrepared, AIError> => {
   const body = input.body
   if (body.request.messages.length === 0) {
     // A turn with no message is an upstream bug, not an empty answer: the agent
@@ -624,6 +653,108 @@ const prepare = (input: Transport.TransportPrepareInput<AcpBody>): Effect.Effect
     )
   }
   return Effect.succeed({ model: body.model, request: body.request })
+}
+
+/**
+ * One prompt, plus **one** corrective re-prompt when the answer fails the
+ * output contract.
+ *
+ * Note: the `text` events are withheld until `done` and replayed as one.
+ * The reducer buffers them anyway and emits nothing before `done`, so nothing
+ * user-visible changes - except that a failed first attempt never reaches the
+ * reducer, and its buffer cannot be glued to the corrective answer's.
+ *
+ * Note: **one** retry, on the same session, guarded by the same conditions the
+ * reducer would fail on: a `parseAgentOutput` failure over a non-empty
+ * buffer, no earlier `error` event, and no abort. A second failure falls
+ * through untouched: the reducer reports it exactly as before.
+ *
+ * Note: each attempt is **drained** (`next()` past its `done`) before the
+ * next starts. Breaking out of the generator instead would run its
+ * abandonment path - `session/cancel` after a completed turn - and a second
+ * `prompt()` would trip the one-turn-at-a-time guard. The wrapper's own
+ * `finally` returns the live attempt, so consumer abandonment still cancels
+ * the agent exactly as a bare `session.prompt` did.
+ *
+ * `onRetry` poisons the session: the agent's memory now holds an exchange
+ * the host transcript does not, so a `reuse` session must not be resumed.
+ */
+const promptWithContractRetry = async function* (
+  session: AcpSession,
+  request: NormalizedRequest,
+  catalog: readonly NormalizedTool[],
+  cancellation: AbortController,
+  onRetry: () => void,
+): AsyncGenerator<AcpEvent> {
+  const signal = cancellation.signal
+  let buffer = ""
+  let failed = false
+  let retried = false
+  let sawDone = false
+  let attempt = session.prompt(request, { signal })[Symbol.asyncIterator]()
+  try {
+    for (;;) {
+      const next = await attempt.next()
+      if (next.done === true) return
+      const event = next.value
+      if (event.type === "text") {
+        buffer += event.text
+        continue
+      }
+      if (event.type === "error") {
+        failed = true
+        yield event
+        continue
+      }
+      if (event.type === "done") {
+        sawDone = true
+        const parsed = buffer.trim() === "" ? undefined : parseAgentOutput(buffer, catalog)
+        if (parsed !== undefined && !parsed.ok && !retried && !failed && !signal.aborted) {
+          // Drain the finished attempt before re-prompting: its `finally`
+          // disarms the one-turn guard on the nominal path (no cancel).
+          await attempt.next()
+          // The abort may have landed during the drain: never re-prompt then.
+          if (signal.aborted) return
+          retried = true
+          sawDone = false
+          onRetry()
+          buffer = ""
+          attempt = session.prompt(
+            {
+              system: [],
+              tools: request.tools,
+              messages: [
+                {
+                  role: "user",
+                  text:
+                    `Your previous answer did not follow the output contract: ${parsed.error.message} ` +
+                    "Answer again, using only the contract JSON object, with no text around it.",
+                },
+              ],
+              resume: true,
+            },
+            { signal },
+          )[Symbol.asyncIterator]()
+          continue
+        }
+        if (buffer !== "") yield { type: "text", text: buffer }
+        yield event
+        // Drain before returning, for the same reason as above.
+        await attempt.next()
+        return
+      }
+      yield event
+    }
+  } finally {
+    // Abort **before** awaiting `return()`: an inner generator parked in
+    // `nextUpdate()` can only run its own `finally` once the signal wakes
+    // it, and that `finally` now awaits the child's observed exit - so
+    // awaiting `return()` here is bounded and is what makes the frame
+    // stream end only after the process is gone. A turn that already
+    // reached `done` keeps the nominal path (no cancel, no kill).
+    if (!sawDone) cancellation.abort()
+    await attempt.return?.(undefined)
+  }
 }
 
 /**
@@ -643,12 +774,30 @@ const execute = (
   _request: LLMRequest,
   _runtime: TransportRuntime,
   settings: AcpProviderSettings,
-): Effect.Effect<TransportExecution<string>, AIError, Scope.Scope> =>
+): Effect.Effect<TransportExecution, AIError, Scope.Scope> =>
   Effect.gen(function* () {
     // The mode is decided **before** everything else: `beginTurn` always
     // returns a `TurnSession`, and nothing after it knows (nor should know) which
     // mode produced the session. It also applies the model and the effort, both
     // part of the retryable phase.
+    // Registered **before** `beginTurnRecovering`, so it runs **last** at
+    // Scope close (reverse order): after cancellation, poisoning and the
+    // session release. If this turn's agent died - crash, or the abort
+    // terminating it - evict it and its pool, so the next turn spawns a
+    // fresh process instead of acquiring the corpse. By construction the
+    // child exit has already been observed by then (the generator awaits
+    // it), so `dead` is settled, not racy.
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        try {
+          if (await agentIsDead(settings)) await evictAgent(settings)
+        } catch {
+          // Eviction is cache hygiene: a failure here must never mask the
+          // turn's own outcome. The next turn's recovery path still sees a
+          // dead agent and replaces it.
+        }
+      }),
+    )
     const turn = yield* beginTurnRecovering(settings, prepared, true)
     // Registered **after** `beginTurn`: a `Scope`'s finalisers run in reverse
     // order, so cancellation fires before the release - and the poisoning before
@@ -676,7 +825,9 @@ const execute = (
       // cancellation paths (stream interruption, signal armed by the Scope)
       // converge on the same `session/cancel`, and the agent is stopped even if
       // the generator remains suspended in `nextUpdate()`.
-      turn.session.prompt(request, { signal: cancellation.signal }),
+      promptWithContractRetry(turn.session, request, request.tools, cancellation, () =>
+        turn.poison(),
+      ),
       // An exception from the generator becomes a stream failure: an `AIError`
       // naming the command is better than a frame aborted in silence.
       (error: unknown) => toFrameError(error, settings),
@@ -696,34 +847,70 @@ const execute = (
     return { frames }
   })
 
-/** The transport, closed over its settings (the route is rebuilt for each). */
-export const makeTransport = (
-  settings: AcpProviderSettings,
-): Transport.Transport<AcpBody, AcpPrepared, string> => ({
+/** The transport shape the host executor drives (see `TransportPrepareInput`). */
+export interface AcpTransport {
+  readonly id: string
+  readonly prepare: (input: TransportPrepareInput) => Effect.Effect<AcpPrepared, AIError>
+  readonly execute: (
+    prepared: AcpPrepared,
+    request: LLMRequest,
+    runtime: TransportRuntime,
+  ) => Effect.Effect<TransportExecution, AIError, Scope.Scope>
+}
+
+/** The transport, closed over its settings (the api is rebuilt for each model). */
+export const makeTransport = (settings: AcpProviderSettings): AcpTransport => ({
   id: `${ROUTE_ID}/transport`,
   prepare,
-  execute: (prepared, request, runtime) => execute(prepared, request, runtime, settings),
+  execute: (prepared: AcpPrepared, request: LLMRequest, runtime: TransportRuntime) =>
+    execute(prepared, request, runtime, settings),
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The route
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** The complete route, ready to produce a `LanguageModel`. */
-export const makeRoute = (settings: AcpProviderSettings): Route<AcpBody, AcpPrepared, undefined> =>
-  Route.make({
-    id: ROUTE_ID,
+/**
+ * Builds the `LanguageModel` for one model id: protocol + transport as the
+ * raw record lifted verbatim from the pre-2.5 live shape (base commit
+ * `9ade6de`), carried as `model.api`.
+ *
+ * Note: deliberately NOT `LanguageModel.make`. That helper views the api
+ * behind a module-local `Symbol("opencode.ai.api")`; the host runs its own
+ * `@opencode/ai` instance (the plugin's `node_modules` copy is a different
+ * module there), so its `internal()` cannot unwrap our Symbol and the shown
+ * view carries no `protocol` for its `isRecord` fallback - every turn dies
+ * with "The acp-stdio API was not built by Api.http or Api.make". The raw
+ * record below bears `protocol`, which is exactly that fallback, and is the
+ * shape the live checkout has always run on 2.5 hosts. No `Api.http` import
+ * is needed for it.
+ *
+ * Note: the placeholder baseURL is mandatory - the 2.5 executor refuses a
+ * model without one, and the ACP transport never calls it.
+ */
+export const makeModel = (settings: AcpProviderSettings, modelID: string): LanguageModel => {
+  // The protocol is built **here**, hence with the settings: that is what
+  // lets `systemSuffix` reach `body.from` with no global state.
+  const protocol = makeProtocol(settings)
+  const transport = makeTransport(settings)
+  const api = {
+    name: ROUTE_ID,
+    kind: "language" as const,
+    protocol,
+    path: "/",
+    baseURL: PLACEHOLDER_BASE_URL,
+    transport,
+    compact: undefined,
+    with: () => api,
+  }
+  return {
+    kind: "language",
+    id: ModelID.make(modelID),
     provider: providerIdOf(settings),
-    // The protocol is built **here**, hence with the settings: that is what
-    // lets `systemSuffix` reach `body.from` with no global state.
-    protocol: makeProtocol(settings),
-    // Mandatory placeholder - see `PLACEHOLDER_BASE_URL`.
-    endpoint: Endpoint.path("/", { baseURL: PLACEHOLDER_BASE_URL }),
-    // stdio: neither token nor header. `Auth.none` explicitly says "no HTTP
-    // authentication" rather than leaving it looking missing.
-    auth: Auth.none,
-    transport: makeTransport(settings),
-  }).with({ compact: undefined })
+    api,
+    auth: { type: "none" },
+  } as LanguageModel
+}
 
 /** The reducer's state, re-exported so the tests only import the adapter. */
 export type { ReducerState }

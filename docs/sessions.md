@@ -50,11 +50,15 @@ agent's.
 
 ## Cancellation
 
-`Esc` stops the turn within a few hundred ms: the agent gets `session/cancel`,
-the stream ends with no orphan `finish`, and the session and process stay
-usable. Under `reuse`, a cancelled turn still closes the ACP session — its
-memory may have stopped mid-turn, so resuming it would corrupt the context
-silently. Losing one `session/new` beats that.
+`Esc` stops the turn: the agent gets `session/cancel`, a bounded moment to
+settle, and its process is then terminated (`SIGTERM`, then `SIGKILL`). The
+stream settles only once the child has actually exited, ending
+`done: cancelled` with no `error` event and no orphan `finish`. Neither the
+session nor the process is reused after a cancel — the next turn spawns a
+fresh agent — so other conversations sharing that agent lose their in-flight
+turn and recover on the replacement. Under `reuse` the cancelled session is
+also closed: its memory may have stopped mid-turn, so resuming it would
+corrupt the context silently. Losing one `session/new` beats that.
 
 ## Agent recovery
 

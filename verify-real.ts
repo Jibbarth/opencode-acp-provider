@@ -4,7 +4,7 @@
  * Deliberately outside `bun test`: the suite must not depend on an installed,
  * authenticated agent. This probe is the evidence that the whole chain works -
  * OpenCode -> `LLMRequest` -> Effect `Transport` -> stdio JSON-RPC -> agent ->
- * `AcpEvent` -> `LLMEvent` - and not only the path to `fake-acp`.
+ * `AcpEvent` -> `StreamEvent` - and not only the path to `fake-acp`.
  *
  *   bun verify-real.ts copilot --acp
  *   bun verify-real.ts gemini --experimental-acp
@@ -12,17 +12,26 @@
  */
 import { Effect, Result, Stream } from "effect"
 import {
+  AI,
   ai,
   Message,
   SystemPart,
   ToolEntry,
   Usage,
 } from "@opencode/ai/effect"
-import type { LLMEvent } from "@opencode/ai/effect"
+import type { StreamEvent } from "@opencode/ai/effect"
+
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
 
 import { model } from "./src/index.js"
 import { closeCachedAgents } from "./src/adapters/opencode-transport.js"
-import type { AcpPrepared } from "./src/adapters/opencode-transport.js"
 
 const command = process.argv[2] ?? "copilot"
 const args = process.argv.slice(3)
@@ -33,9 +42,8 @@ const settings = {
 }
 
 const languageModel = model("gpt-5.6-terra", settings)
-const route = languageModel.route
 console.log(`# agent    : ${command} ${settings.args.join(" ")}`)
-console.log(`# route    : id=${route.id} protocol=${route.protocol} transport=${route.transport.id}`)
+console.log(`# api      : name=${languageModel.api.name} kind=${languageModel.api.kind}`)
 
 // The contract is required by default: without that instruction the agent simply
 // answers "pong" and the analysis fails, which would test the agent's
@@ -61,16 +69,11 @@ const request = ai.request({
   maxTokens: 200,
 })
 
-// The ACP transport does no HTTP: an executor that dies if called is supplied,
-// so any regression is immediately visible.
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
 const outcome = await Effect.runPromise(
   Effect.scoped(
     Effect.gen(function* () {
-      const body = yield* route.body.from(request)
-      const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-      return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+      return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
     }),
   ).pipe(Effect.result),
 )
@@ -81,8 +84,8 @@ if (Result.isFailure(outcome)) {
   process.exit(1)
 }
 
-const events: readonly LLMEvent[] = outcome.success
-console.log(`\n# ${events.length} evenements LLMEvent`)
+const events: readonly StreamEvent[] = outcome.success
+console.log(`\n# ${events.length} evenements StreamEvent`)
 let ok = true
 
 for (const e of events) {
@@ -103,7 +106,7 @@ for (const e of events) {
       break
     case "step-finish":
     case "finish": {
-      console.log(`\n[${e.type}] reason=${e.reason.normalized}`)
+      console.log(`\n[${e.type}] reason=${e.reason}`)
       if (e.usage) {
         // `Usage` is a schema class: a plain object would fail the stream with
         // a misleading message, so it is checked for real rather than by name.

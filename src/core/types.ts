@@ -337,7 +337,8 @@ export interface AcpAgent {
   /** Protocol version negotiated during `initialize`. */
   readonly protocolVersion: number
   /**
-   * The subprocess is gone, or we closed it - **not** merely unreachable.
+   * The subprocess is gone, is being terminated, or we closed it - **not**
+   * merely unreachable.
    *
    * Note: a retry needs this. A `session/new` that rejects and a
    * `set_config_option` the agent refuses look alike from the outside and need
@@ -372,6 +373,12 @@ export interface AcpSession {
    * be more dangerous than providing it. The implementation therefore cancels
    * the turn automatically when the consumer abandons the iteration (`break`,
    * `return`, `throw`), with or without a signal.
+   *
+   * Note: an abort (or abandonment) sends `session/cancel`, then
+   * **terminates the agent process** and completes only once its exit is
+   * observed: the process is never reused after a cancel, so the next turn
+   * runs on a fresh agent. The turn ends `done: cancelled` with no `error`
+   * event for the kill itself.
    */
   prompt(
     request: NormalizedRequest,

@@ -8,36 +8,44 @@
  *
  * Note: `model` is **synchronous** and can **fail**. An invalid configuration
  * is a `ProviderConfigurationError` thrown here, not a request `AIError`. That
- * is exactly `@opencode/ai`'s distinction (see `ProviderConfigurationError` in
- * `schema/errors.d.ts`), and the reason `parseSettings` returns a diagnostic
- * rather than throwing: the message must name the offending field.
+ * is exactly `@opencode/ai`'s distinction (see `schema/errors.d.ts`), and the
+ * reason `parseSettings` returns a diagnostic rather than throwing: the message
+ * must name the offending field.
  */
 
 import { ProviderConfigurationError } from "@opencode/ai/effect"
-import type { LanguageModel, ProviderOptions } from "@opencode/ai/effect"
-import type { ProviderPackage } from "@opencode/ai/effect"
+import type { LanguageModel } from "@opencode/ai/effect"
 
-import { makeRoute, providerIdOf } from "./adapters/opencode-transport.js"
+import { makeModel, providerIdOf } from "./adapters/opencode-transport.js"
 import { parseSettings } from "./settings.js"
-import type { AcpProviderSettings, RawProviderSettings } from "./settings.js"
-
-/** The `ProviderPackage.Definition` contract, as OpenCode consumes it. */
-export type ProviderPackageContract = ProviderPackage.Definition<
-  AcpProviderSettings,
-  ProviderOptions,
-  undefined
->
+import type { RawProviderSettings } from "./settings.js"
 
 /** The only function the OpenCode server needs to call. */
-export type ModelContract = (modelID: string, settings: RawProviderSettings) => LanguageModel<ProviderOptions, undefined>
+export type ModelContract = (modelID: string, settings: RawProviderSettings) => LanguageModel
+
+/**
+ * The provider-package contract, as OpenCode consumes it.
+ *
+ * Note: `@opencode/ai` 2.5.1 does not export its `ProviderPackage.Definition`
+ * type (it did in 2.2.x, when this check imported it), so the shape is spelled
+ * out here: annotating `model` with it keeps drift in our own signature a
+ * compile error. Drift in the SDK's expected signature itself is covered by
+ * `verify:package` and the end-to-end suite, not by the compiler.
+ */
+export type ProviderPackageContract = {
+  readonly model: (
+    modelID: string,
+    settings: Readonly<Record<string, unknown>>,
+  ) => LanguageModel
+}
 
 /**
  * Builds the `LanguageModel` of an ACP agent model.
  *
- * Note: the route is rebuilt **on every call**. It carries the settings (the
+ * Note: the api is rebuilt **on every call**. It carries the settings (the
  * `systemSuffix` reaches `body.from`, the policy reaches the spawn), and sharing
  * it between two providers would let one be driven by the other's configuration.
- * The cost is nil: a `Route` is only a description, and the agent itself is
+ * The cost is nil: an api record is only a description, and the agent itself is
  * cached at module level.
  *
  * Note: one module serves **every** ACP provider, which is why the provider
@@ -58,7 +66,7 @@ export const model: ModelContract = (modelID, settings) => {
     const id = typeof settings.provider === "string" ? settings : { provider: undefined }
     throw new ProviderConfigurationError({ provider: providerIdOf(id), message: parsed.message })
   }
-  return makeRoute(parsed.value).model({ id: modelID })
+  return makeModel(parsed.value, modelID)
 }
 
 /**

@@ -33,8 +33,17 @@
  */
 
 import { Effect, Result, Stream } from "effect"
-import { ai, type LLMRequest, Message, ProviderInternalError, SystemPart, ToolEntry, Usage } from "@opencode/ai/effect"
-import type { LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import { AI, ai, type LLMRequest, Message, ProviderInternalError, SystemPart, ToolEntry, Usage } from "@opencode/ai/effect"
+import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
+
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
 
 import { createAcpAgent } from "./src/acp/agent.js"
 import { AcpResponseError } from "./src/adapters/opencode-protocol.js"
@@ -42,7 +51,6 @@ import { SessionPool } from "./src/core/session-pool.js"
 import type { AcpAgent, AcpSession, NormalizedMessage, NormalizedRequest } from "./src/core/types.js"
 import { renderRequest } from "./src/core/prompt.js"
 import { closeCachedAgents } from "./src/adapters/opencode-transport.js"
-import type { AcpPrepared } from "./src/adapters/opencode-transport.js"
 import { model } from "./src/index.js"
 import { parseSettings } from "./src/settings.js"
 import type { AcpProviderSettings } from "./src/settings.js"
@@ -149,21 +157,16 @@ const requestOf = (languageModel: LanguageModel, steps: readonly Step[]): LLMReq
     maxTokens: 200,
   })
 
-/** The ACP transport does no HTTP: an executor that dies if called says so. */
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
 /** Runs one turn through the provider and reads the answer back. */
 const runTurn = async (settings: AcpProviderSettings, steps: readonly Step[]): Promise<TurnReport> => {
   const languageModel = model(MODEL, settings)
   const request = requestOf(languageModel, steps)
-  const route = languageModel.route
   const started = Date.now()
   const outcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const body = yield* route.body.from(request)
-        const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-        return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+        return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
       }),
     ).pipe(Effect.result),
   )
@@ -179,7 +182,7 @@ const runTurn = async (settings: AcpProviderSettings, steps: readonly Step[]): P
 }
 
 /** The visible answer, the last `usage`, and anything the turn complained about. */
-const readEvents = (events: readonly LLMEvent[]): Omit<TurnReport, "ms"> => {
+const readEvents = (events: readonly StreamEvent[]): Omit<TurnReport, "ms"> => {
   let text = ""
   let usage: TurnReport["usage"]
   for (const event of events) {

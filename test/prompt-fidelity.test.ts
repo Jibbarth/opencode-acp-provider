@@ -44,7 +44,7 @@ import { fileURLToPath } from "node:url"
 
 import { Effect, Result, Stream } from "effect"
 import {
-  ai, type LLMRequest,
+  AI, ai, type LLMRequest,
   Message,
   SystemPart,
   ToolCallPart,
@@ -52,12 +52,20 @@ import {
   ToolNamespace,
   ToolResultPart,
 } from "@opencode/ai/effect"
-import type { LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
+
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
 
 import { fromRequest, halt, initialState, reduce } from "../src/adapters/opencode-protocol.js"
 import type { ReducerEvent } from "../src/adapters/opencode-protocol.js"
 import { closeCachedAgents } from "../src/adapters/opencode-transport.js"
-import type { AcpPrepared } from "../src/adapters/opencode-transport.js"
 import type { NormalizedMessage, NormalizedRequest, NormalizedTool } from "../src/core/types.js"
 import { renderRequest } from "../src/core/prompt.js"
 import { model } from "../src/index.js"
@@ -78,7 +86,6 @@ afterAll(async () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** The ACP transport never does HTTP: the executor must therefore die loudly. */
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
 /** The fake agent's settings; fails loudly if the validation goes wrong. */
 function fakeSettings(env: Record<string, string> = {}): AcpProviderSettings {
@@ -467,11 +474,8 @@ describe("the prompt received on the wire is byte for byte the rendered prompt",
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
           const request = buildRequest(languageModel)
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-          return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -494,7 +498,7 @@ describe("the prompt received on the wire is byte for byte the rendered prompt",
 
     // 3. The turn itself ended normally: the capture must not have disturbed the
     //    protocol.
-    const events: readonly LLMEvent[] = outcome.success
+    const events: readonly StreamEvent[] = outcome.success
     expect(events.map((e) => e.type)).toEqual([
       "step-start",
       "text-start",
@@ -528,10 +532,7 @@ describe("the prompt received on the wire is byte for byte the rendered prompt",
       const outcome = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const route = languageModel.route
-            const body = yield* route.body.from(request)
-            const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-            return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+            return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
           }),
         ).pipe(Effect.result),
       )

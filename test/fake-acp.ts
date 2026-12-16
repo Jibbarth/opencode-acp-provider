@@ -59,6 +59,8 @@
  * | `FAKE_EXIT_AT_INIT=1`          | exits before answering `initialize`                        |
  * | `FAKE_SLOW_INIT_MS=<n>`        | `initialize` only answers after `<n>` ms (tests the timeout) |
  * | `FAKE_SLOW_MS=<n>`             | deliberate latency, interruptible by `session/cancel`      |
+ * | `FAKE_IGNORE_CANCEL=1`         | records `session/cancel` but never reacts to it (the turn stays parked) |
+ * | `FAKE_IGNORE_SIGTERM=1`        | ignores `SIGTERM` (only `SIGKILL` stops it)                         |
  * | `FAKE_CANCEL_FILE=<path>`      | records every `session/cancel` received (dated proof of the cancellation) |
  * | `FAKE_OUTPUT=<x>`              | answer shape: `contract` (default), `raw`, `fenced`, `hallucinated`, `bad-type` |
  * | `FAKE_PROMPT_FILE=<path>`      | writes the prompt **received**, character by character, to this file |
@@ -107,13 +109,23 @@ const SLOW_MS = positiveInt("FAKE_SLOW_MS")
  * not answering in the requested format at all, burying it in a markdown block,
  * proposing a tool that does not exist, or getting the `type` wrong.
  */
-type OutputMode = "contract" | "raw" | "fenced" | "hallucinated" | "bad-type"
+type OutputMode = "contract" | "raw" | "raw-then-contract" | "fenced" | "hallucinated" | "bad-type"
 
 const OUTPUT_MODE = ((): OutputMode => {
   const raw = process.env["FAKE_OUTPUT"]
-  if (raw === "raw" || raw === "fenced" || raw === "hallucinated" || raw === "bad-type") return raw
+  if (
+    raw === "raw" ||
+    raw === "raw-then-contract" ||
+    raw === "fenced" ||
+    raw === "hallucinated" ||
+    raw === "bad-type"
+  )
+    return raw
   return "contract"
 })()
+
+/** Prompts answered so far: only `raw-then-contract` reads it. */
+let promptsSeen = 0
 
 /** The contract's JSON, possibly deformed according to `FAKE_OUTPUT`. */
 const answer = (text: string): string => {
@@ -121,6 +133,9 @@ const answer = (text: string): string => {
   switch (OUTPUT_MODE) {
     case "raw":
       return text
+    case "raw-then-contract":
+      // First prompt raw (the failure to heal), every later prompt honest.
+      return promptsSeen > 1 ? contract : text
     case "fenced":
       return `Here is my answer:\n\`\`\`json\n${contract}\n\`\`\`\n`
     case "hallucinated":
@@ -419,7 +434,10 @@ class FakeAgent {
 
   /** `session/cancel`: the session is remembered, `wait()` notices on the next tick. */
   cancel(params: acp.CancelNotification): void {
-    this.cancelled.add(params.sessionId)
+    // `FAKE_IGNORE_CANCEL=1`: the cancel is recorded below but never acted
+    // on, so `wait()` runs its full latency - the reproduction of an agent
+    // that ignores `session/cancel` and keeps working.
+    if (!flag("FAKE_IGNORE_CANCEL")) this.cancelled.add(params.sessionId)
     // `FAKE_CANCEL_FILE=<path>`: the **dated** proof of the cancellation is
     // deposited. Without it a test can only check that the cancellation was
     // *requested* - which is precisely the point: a fast return does not prove
@@ -472,6 +490,7 @@ class FakeAgent {
     if (promptFile !== undefined) {
       appendFileSync(promptFile, `${PROMPT_SEPARATOR}\n${promptText(params)}\n`)
     }
+    promptsSeen += 1
     const text = userText(promptText(params))
     const notify = (update: acp.SessionUpdate): Promise<void> =>
       cx.notify(acp.methods.client.session.update, { sessionId: params.sessionId, update })
@@ -518,6 +537,16 @@ class FakeAgent {
       const verdict =
         selected === "allow-once" ? "ALLOWED" : selected === "reject-once" ? "DENIED" : "CANCELLED"
       await notify(chunk(answer(verdict)))
+    } else if (
+      OUTPUT_MODE === "raw-then-contract" &&
+      promptsSeen > 1 &&
+      text.includes("did not follow the output contract") &&
+      text.includes("TOOL_OK")
+    ) {
+      // The connector's corrective re-prompt: answer with an honest tool
+      // proposal, so a test can watch the synthesised id minting continue
+      // from the transcript after a healed contract miss.
+      await notify(chunk(answerTool("read", { filePath: "README.md" })))
     } else if (text.includes("TOOL_PROPOSAL")) {
       // Note: the core path. The agent **proposes** an OpenCode tool and
       // executes nothing itself. It is ordinary text on the ACP side - the
@@ -627,6 +656,11 @@ const agent = new FakeAgent()
 // leak test verify **precisely** that *that* process is dead, rather than
 // counting `ps` output and waiting long enough for an orphan to disappear on
 // its own.
+// `FAKE_IGNORE_SIGTERM=1`: only `SIGKILL` can stop this process, so a
+// terminator that merely *requests* the kill can be told from one that
+// awaits the exit.
+if (flag("FAKE_IGNORE_SIGTERM")) process.on("SIGTERM", () => undefined)
+
 const PID_FILE = process.env["FAKE_PID_FILE"]
 if (PID_FILE !== undefined) {
   writeFileSync(PID_FILE, `${process.pid}\n`)
