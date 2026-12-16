@@ -511,7 +511,7 @@ const refuseRepeat = (state: ReducerState, name: string, input: unknown): Reduct
   return {
     state: { ...state, stepFinished: true, terminal: true },
     events: [
-      { type: "step-finish", index: state.step, reason: { normalized: "error" } },
+      { type: "step-finish", index: state.step, reason: "error" },
       { type: "provider-error", message: loopMessage(decision.verdict) },
     ],
   }
@@ -702,7 +702,7 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
     case "error": {
       ensureStep()
       closeReasoning()
-      events.push({ type: "step-finish", index: next.step, reason: { normalized: "error" } })
+      events.push({ type: "step-finish", index: next.step, reason: "error" })
       // The protocol converts this marker to an AIError carrying the message.
       events.push({ type: "provider-error", message: event.message })
       return { state: { ...next, stepFinished: true, terminal: true }, events }
@@ -724,7 +724,7 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
         next.buffer.trim() === "" ? undefined : parseAgentOutput(next.buffer, next.catalog)
       if (parsed !== undefined && !parsed.ok) {
         // The protocol turns this marker into a stream failure, not a finish.
-        events.push({ type: "step-finish", index: next.step, reason: { normalized: "error" } })
+        events.push({ type: "step-finish", index: next.step, reason: "error" })
         events.push({ type: "provider-error", message: parsed.error.message })
         return { state: { ...next, stepFinished: true, terminal: true }, events }
       }
@@ -738,7 +738,7 @@ export const reduce = (state: ReducerState, event: AcpEvent): Reduction => {
       // they are not emitted: the turn is over, with the message the user needs.
       if (next.terminal) return { state: next, events }
 
-      const reason = { normalized: finishReasonOf(next, event.stopReason) } as const
+      const reason = finishReasonOf(next, event.stopReason)
       events.push({
         type: "step-finish",
         index: next.step,
@@ -794,7 +794,7 @@ export const halt = (state: ReducerState): Reduction => {
   // Same as in `done`: a refusal emitted its own terminator, and a second one
   // would be refused by the core.
   if (next.terminal) return { state: next, events }
-  const reason = { normalized: haltReason(next) } as const
+  const reason = haltReason(next)
   const usage = next.usage
   events.push({
     type: "step-finish",

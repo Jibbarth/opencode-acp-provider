@@ -339,7 +339,7 @@ describe("AcpEvent -> LLMEvent reducer", () => {
       { type: "done", stopReason: "end_turn" },
     ])
     expect(events.filter((e) => e.type === "tool-call").map((e) => e.id)).toEqual(["a", "b"])
-    expect(first(events, "finish").reason.normalized).toBe("tool-calls")
+    expect(first(events, "finish").reason).toBe("tool-calls")
   })
 
   test.each([
@@ -350,8 +350,8 @@ describe("AcpEvent -> LLMEvent reducer", () => {
     ["max_turn_requests", "stop"],
   ] as const)("stopReason %s → finishReason %s", (stopReason, expected) => {
     const { events } = replay([say("there you go"), { type: "done", stopReason }])
-    expect(first(events, "finish").reason.normalized).toBe(expected)
-    expect(first(events, "step-finish").reason.normalized).toBe(expected)
+    expect(first(events, "finish").reason).toBe(expected)
+    expect(first(events, "step-finish").reason).toBe(expected)
   })
 
   test('a tool call forces "tool-calls", even with an "end_turn" stopReason', () => {
@@ -369,8 +369,8 @@ describe("AcpEvent -> LLMEvent reducer", () => {
       },
       { type: "done", stopReason: "end_turn" },
     ])
-    expect(first(events, "finish").reason.normalized).toBe("tool-calls")
-    expect(first(events, "step-finish").reason.normalized).toBe("tool-calls")
+    expect(first(events, "finish").reason).toBe("tool-calls")
+    expect(first(events, "step-finish").reason).toBe("tool-calls")
   })
 
   test("an error ends the stream with provider-error, and the following done is ignored", () => {
@@ -632,7 +632,7 @@ describe("AcpEvent -> LLMEvent reducer", () => {
     const { state } = replay([
       { type: "tool", id: "c", name: "bash", title: "ls", kind: "execute", status: "pending", input: {} },
     ])
-    expect(first(halt(state).events, "finish").reason.normalized).toBe("tool-calls")
+    expect(first(halt(state).events, "finish").reason).toBe("tool-calls")
   })
 })
 
@@ -669,8 +669,8 @@ describe("the core mechanism: the output contract becomes a tool-call", () => {
     expect(indexOfType(events, "tool-result")).toBe(-1)
     expect(indexOfType(events, "tool-error")).toBe(-1)
     // It is that reason which makes the OpenCode loop continue.
-    expect(first(events, "finish").reason.normalized).toBe("tool-calls")
-    expect(first(events, "step-finish").reason.normalized).toBe("tool-calls")
+    expect(first(events, "finish").reason).toBe("tool-calls")
+    expect(first(events, "step-finish").reason).toBe("tool-calls")
     // The call enters the registry: it will not be emitted again.
     expect(state.tools.size).toBe(1)
     expect(first(events, "tool-input-delta").text).toBe('{"filePath":"README.md"}')
@@ -1052,7 +1052,7 @@ describe("end to end: the real route against the ACP agent", () => {
       "finish",
     ])
     expect(events.filter((e) => e.type === "text-delta").map((e) => e.text)).toEqual(["PONG"])
-    expect(first(events, "finish").reason.normalized).toBe("stop")
+    expect(first(events, "finish").reason).toBe("stop")
   })
 
   test("the prompt holds the system, the tool catalogue and the transcript", async () => {
@@ -1123,7 +1123,7 @@ describe("end to end: the real route against the ACP agent", () => {
     expect(indexOfType(events, "tool-result")).toBe(-1)
     expect(indexOfType(events, "tool-error")).toBe(-1)
     // That is what makes the OpenCode loop continue.
-    expect(first(events, "finish").reason.normalized).toBe("tool-calls")
+    expect(first(events, "finish").reason).toBe("tool-calls")
   })
 
   test('a conforming "tool" answer becomes a tool-call WITHOUT tool-result, and ends in tool-calls', async () => {
@@ -1155,7 +1155,7 @@ describe("end to end: the real route against the ACP agent", () => {
     expect(first(events, "tool-call").providerExecuted).toBeUndefined()
     expect(indexOfType(events, "tool-result")).toBe(-1)
     expect(indexOfType(events, "tool-error")).toBe(-1)
-    expect(first(events, "finish").reason.normalized).toBe("tool-calls")
+    expect(first(events, "finish").reason).toBe("tool-calls")
   })
 
   test("an agent answering in raw prose fails as provider-error, with no truncation", async () => {
