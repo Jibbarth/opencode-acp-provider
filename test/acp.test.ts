@@ -689,6 +689,63 @@ describe("cancellation", () => {
     }
   })
 
+  // Regression (issue #4): an agent that ignores `session/cancel` must not
+  // survive the abort. The iteration is raced against a bound so the unfixed
+  // code fails as a timeout instead of hanging the suite; the finally closes
+  // then kill the child either way, so no fake is left behind.
+  const abortAgainstIgnoringAgent = async (env: Record<string, string>, boundMs: number): Promise<void> => {
+    const pidFile = await tmpPidFile("ignore-cancel")
+    const cancelFile = join(pidFile, "..", "cancels.log")
+    const local = await spawnTrackedFake(
+      { FAKE_SLOW_MS: "60000", FAKE_IGNORE_CANCEL: "1", FAKE_CANCEL_FILE: cancelFile, ...env },
+      pidFile,
+    )
+    try {
+      const pid = await readPid(pidFile)
+      const session = await local.open()
+      try {
+        const controller = new AbortController()
+        const events: AcpEvent[] = []
+        const iteration = (async () => {
+          for await (const event of session.prompt(request("TICK"), { signal: controller.signal })) {
+            events.push(event)
+            if (event.type === "thought") controller.abort()
+          }
+        })()
+        const outcome = await Promise.race([
+          iteration.then(() => "settled" as const),
+          Bun.sleep(boundMs).then(() => "timeout" as const),
+        ])
+        expect(outcome).toBe("settled")
+        expect(events.at(-1)).toEqual({ type: "done", stopReason: "cancelled" })
+        // A cancel is not a failure: killing the child must not surface an
+        // `error` event (which the reducer turns into a provider-error).
+        expect(events.some((e) => e.type === "error")).toBe(false)
+        // Terminated means *gone*: the process is already dead when the
+        // iteration ends, not merely signalled.
+        expect(isAlive(pid)).toBe(false)
+        expect(local.dead).toBe(true)
+        // `session/cancel` still went out before the kill.
+        const cancels = await readFile(cancelFile, "utf8").catch(() => "")
+        expect(cancels.trim().split("\n").filter((line) => line !== "").length).toBeGreaterThanOrEqual(1)
+      } finally {
+        await session.close()
+      }
+    } finally {
+      await local.close()
+    }
+  }
+
+  test("an abort terminates an agent that ignores session/cancel", async () => {
+    await abortAgainstIgnoringAgent({}, 5_000)
+  }, 15_000)
+
+  test("an abort terminates an agent that ignores session/cancel and SIGTERM", async () => {
+    // SIGKILL escalation: the terminator must await the exit after SIGKILL,
+    // not merely request it (2 s SIGTERM grace + kill + exit fits in 8 s).
+    await abortAgainstIgnoringAgent({ FAKE_IGNORE_SIGTERM: "1" }, 8_000)
+  }, 20_000)
+
   test("a consumer abandonment WITHOUT a signal returns immediately", async () => {
     // Regression of the 80 s hang: the `finally` waited for the complete
     // `session/prompt`. A `break` without an `AbortSignal` therefore made the

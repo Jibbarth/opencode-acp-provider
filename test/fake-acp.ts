@@ -59,6 +59,8 @@
  * | `FAKE_EXIT_AT_INIT=1`          | exits before answering `initialize`                        |
  * | `FAKE_SLOW_INIT_MS=<n>`        | `initialize` only answers after `<n>` ms (tests the timeout) |
  * | `FAKE_SLOW_MS=<n>`             | deliberate latency, interruptible by `session/cancel`      |
+ * | `FAKE_IGNORE_CANCEL=1`         | records `session/cancel` but never reacts to it (the turn stays parked) |
+ * | `FAKE_IGNORE_SIGTERM=1`        | ignores `SIGTERM` (only `SIGKILL` stops it)                         |
  * | `FAKE_CANCEL_FILE=<path>`      | records every `session/cancel` received (dated proof of the cancellation) |
  * | `FAKE_OUTPUT=<x>`              | answer shape: `contract` (default), `raw`, `fenced`, `hallucinated`, `bad-type` |
  * | `FAKE_PROMPT_FILE=<path>`      | writes the prompt **received**, character by character, to this file |
@@ -432,7 +434,10 @@ class FakeAgent {
 
   /** `session/cancel`: the session is remembered, `wait()` notices on the next tick. */
   cancel(params: acp.CancelNotification): void {
-    this.cancelled.add(params.sessionId)
+    // `FAKE_IGNORE_CANCEL=1`: the cancel is recorded below but never acted
+    // on, so `wait()` runs its full latency - the reproduction of an agent
+    // that ignores `session/cancel` and keeps working.
+    if (!flag("FAKE_IGNORE_CANCEL")) this.cancelled.add(params.sessionId)
     // `FAKE_CANCEL_FILE=<path>`: the **dated** proof of the cancellation is
     // deposited. Without it a test can only check that the cancellation was
     // *requested* - which is precisely the point: a fast return does not prove
@@ -651,6 +656,11 @@ const agent = new FakeAgent()
 // leak test verify **precisely** that *that* process is dead, rather than
 // counting `ps` output and waiting long enough for an orphan to disappear on
 // its own.
+// `FAKE_IGNORE_SIGTERM=1`: only `SIGKILL` can stop this process, so a
+// terminator that merely *requests* the kill can be told from one that
+// awaits the exit.
+if (flag("FAKE_IGNORE_SIGTERM")) process.on("SIGTERM", () => undefined)
+
 const PID_FILE = process.env["FAKE_PID_FILE"]
 if (PID_FILE !== undefined) {
   writeFileSync(PID_FILE, `${process.pid}\n`)
