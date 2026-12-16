@@ -746,6 +746,31 @@ describe("cancellation", () => {
     await abortAgainstIgnoringAgent({ FAKE_IGNORE_SIGTERM: "1" }, 8_000)
   }, 20_000)
 
+  test("a consumer abandonment WITHOUT a signal terminates the agent", async () => {
+    // The plan's P4: the abandonment branch used to send `session/cancel` and
+    // leave the child running behind the consumer's back. It now runs the
+    // same stop sequence as an abort, so the agent cannot outlive the turn.
+    const pidFile = await tmpPidFile("abandon")
+    const local = await spawnTrackedFake({ FAKE_SLOW_MS: "1500" }, pidFile)
+    try {
+      const pid = await readPid(pidFile)
+      const session = await local.open()
+      try {
+        for await (const event of session.prompt(request("TICK"))) {
+          expect(event).toEqual({ type: "thought", text: "TICK" })
+          break
+        }
+      } finally {
+        await session.close()
+      }
+      // The generator's `finally` awaited the child's **observed** exit, so
+      // the process is already gone when the iteration ends.
+      expect(isAlive(pid)).toBe(false)
+    } finally {
+      await local.close()
+    }
+  })
+
   test("a consumer abandonment WITHOUT a signal returns immediately", async () => {
     // Regression of the 80 s hang: the `finally` waited for the complete
     // `session/prompt`. A `break` without an `AbortSignal` therefore made the
@@ -1151,6 +1176,28 @@ describe("process lifecycle", () => {
 
     await local.close()
     expect(await waitForDeath(pid)).toBe(true)
+  })
+
+  test("a nominal turn leaves the agent process alive", async () => {
+    // The blast radius of the new kill: it belongs to the **abort** and the
+    // abandonment, never to a turn that ended normally. A nominal turn that
+    // cost the process would respawn an agent on every single turn.
+    const pidFile = await tmpPidFile("nominal")
+    const local = await spawnTrackedFake({}, pidFile)
+    try {
+      const pid = await readPid(pidFile)
+      const session = await local.open()
+      try {
+        const events = await collect(session.prompt(request("TICK")))
+        expect(events.at(-1)).toEqual({ type: "done", stopReason: "end_turn" })
+      } finally {
+        await session.close()
+      }
+      // Still running: the nominal path never arms the stop sequence.
+      expect(isAlive(pid)).toBe(true)
+    } finally {
+      await local.close()
+    }
   })
 
   test("a timed-out initialize leaves no orphan", async () => {
