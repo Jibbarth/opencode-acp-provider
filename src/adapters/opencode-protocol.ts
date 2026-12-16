@@ -214,7 +214,7 @@ export interface ReducerState {
    * is the only way to test "the agent proposed a tool when none was available".
    */
   readonly catalog: readonly NormalizedTool[]
-  /** Emitted tool call counter, for unique `tool-call` ids. */
+  /** Synthesised tool-call counter, seeded by `initialStateFor` above the transcript's ids. */
   readonly calls: number
   /** Ids of tool calls **already emitted** - once per id. */
   readonly tools: ReadonlySet<string>
@@ -492,9 +492,11 @@ const refuseRepeat = (state: ReducerState, name: string, input: unknown): Reduct
  * the agent had already done the work - it only **proposed** it.
  *
  * Note: the `tool-call` id is synthesised here, the only place in the project
- * that dares to. It comes from the `buffer`, not from the transcript, so it
- * cannot collide with an id in `request.messages`, and `fromRequest` echoes it
- * back verbatim on the next turn.
+ * that dares to. `state.calls` is seeded above every `acp-call-N` already in
+ * the transcript (see `initialStateFor`), so ids stay unique across turns of
+ * a session - a fresh counter per request would re-emit `acp-call-0` every
+ * turn and the host would reject the replayed history. `fromRequest` echoes
+ * each id back verbatim on the next turn.
  *
  * Note: the catalogue's `namespace` is **re-read** here rather than transmitted
  * by the agent: the agent only knows the flat name, and our catalogue is what
@@ -859,6 +861,27 @@ interface Textual {
 }
 
 /**
+ * First free synthesised tool-call index for this request.
+ *
+ * Note: seeded from the transcript, never from a process-global counter: the
+ * reducer stays a pure function of `(state, event)`, and a host retry of the
+ * same turn (history unchanged) re-derives the same id instead of inventing a
+ * second call. Only ids this module synthesised are counted; ids minted by
+ * the host or an ACP agent cannot collide with the `acp-call-` prefix.
+ */
+const nextSynthesisedCall = (request: LLMRequest): number => {
+  let next = 0
+  for (const message of request.messages) {
+    for (const part of message.content) {
+      if (part.type !== "tool-call" && part.type !== "tool-result") continue
+      const match = /^acp-call-(\d+)$/.exec(part.id)
+      if (match !== null) next = Math.max(next, Number(match[1]) + 1)
+    }
+  }
+  return next
+}
+
+/**
  * A turn's initial state, catalogue included.
  *
  * Note: `Protocol.stream.initial` receives the resolved `LLMRequest`, the only
@@ -888,6 +911,7 @@ export const initialStateFor = (request: LLMRequest, settings: AcpProviderSettin
   )
   return {
     ...initialState,
+    calls: nextSynthesisedCall(request),
     catalog: flattenTools(request.tools),
     loopScope: scope,
     pending: toolLoop.arm(scope, carriesToolResult(request.messages)),

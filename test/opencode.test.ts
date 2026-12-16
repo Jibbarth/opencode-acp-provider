@@ -36,7 +36,7 @@ import {
 } from "@opencode/ai/effect"
 import type { StreamEvent, LanguageModel } from "@opencode/ai/effect"
 
-import { AcpResponseError, halt, initialState, reduce } from "../src/adapters/opencode-protocol.js"
+import { AcpResponseError, halt, initialState, initialStateFor, reduce } from "../src/adapters/opencode-protocol.js"
 import type { ReducerEvent, ReducerState } from "../src/adapters/opencode-protocol.js"
 import { acquireAgent, closeCachedAgents, forgetAgent } from "../src/adapters/opencode-transport.js"
 import type { AcpEvent } from "../src/core/types.js"
@@ -672,6 +672,57 @@ describe("the core mechanism: the output contract becomes a tool-call", () => {
     // The call enters the registry: it will not be emitted again.
     expect(state.tools.size).toBe(1)
     expect(first(events, "tool-input-delta").text).toBe('{"filePath":"README.md"}')
+  })
+
+  test("a synthesised tool-call id never repeats an id from a previous turn", () => {
+    // Regression: the counter restarted at 0 on every request, so each turn's
+    // first synthesised call was `acp-call-0`. The host then rejected the
+    // replayed history (duplicate id), and switching models in place could
+    // not recover the session. The counter is now seeded above the ids the
+    // transcript already carries.
+    const languageModel = model("gpt-5.6-terra", fakeSettings())
+    const request = ai.request({
+      model: languageModel,
+      system: [SystemPart.make("You are an assistant.")],
+      tools: [
+        ToolEntry.make({
+          name: "read",
+          description: "Reads a project file",
+          inputSchema: { type: "object", properties: { filePath: { type: "string" } } },
+        }),
+      ],
+      messages: [
+        Message.user("read it"),
+        Message.assistant([
+          ToolCallPart.make({ id: "acp-call-0", name: "read", input: { filePath: "a.md" } }),
+        ]),
+        Message.tool(
+          ToolResultPart.make({
+            id: "acp-call-0",
+            name: "read",
+            result: { type: "content", value: [{ type: "text", text: "# A" }] },
+          }),
+        ),
+        Message.assistant([
+          ToolCallPart.make({ id: "acp-call-1", name: "read", input: { filePath: "b.md" } }),
+        ]),
+        Message.tool(
+          ToolResultPart.make({
+            id: "acp-call-1",
+            name: "read",
+            result: { type: "content", value: [{ type: "text", text: "# B" }] },
+          }),
+        ),
+      ],
+    })
+    const state = initialStateFor(request, fakeSettings())
+    const proposal = JSON.stringify({
+      type: "tool",
+      name: "read",
+      arguments: { filePath: "README.md" },
+    })
+    const { events } = replay([raw(proposal), { type: "done", stopReason: "end_turn" }], state)
+    expect(first(events, "tool-call").id).toBe("acp-call-2")
   })
 
   test("two tool requests cannot be rendered in the same turn", () => {
