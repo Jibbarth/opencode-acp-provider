@@ -56,6 +56,15 @@ import {
   Usage,
 } from "@opencode/ai/effect"
 import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
+
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
 import type { Message as MessageType } from "@opencode/ai/effect"
 
 import { model } from "./src/index.js"
@@ -278,7 +287,7 @@ const runTurn = async (
   const outcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+        return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
       }),
     ).pipe(Effect.result),
   )

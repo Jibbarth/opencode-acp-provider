@@ -36,6 +36,15 @@ import {
 } from "@opencode/ai/effect"
 import type { StreamEvent, LanguageModel } from "@opencode/ai/effect"
 
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
+
 import { AcpResponseError, halt, initialState, initialStateFor, reduce } from "../src/adapters/opencode-protocol.js"
 import type { ReducerEvent, ReducerState } from "../src/adapters/opencode-protocol.js"
 import { acquireAgent, closeCachedAgents, forgetAgent } from "../src/adapters/opencode-transport.js"
@@ -944,7 +953,7 @@ const runTurn = async (
   const outcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+        return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
       }),
     ).pipe(Effect.result),
   )
@@ -1211,7 +1220,7 @@ describe("end to end: the real route against the ACP agent", () => {
 
     const outcome = await Effect.runPromise(
       Effect.scoped(Effect.gen(function* () {
-        return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+        return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
       })).pipe(Effect.result),
     )
     expect(Result.isFailure(outcome)).toBe(true)
@@ -1329,7 +1338,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          return yield* Stream.runCollect(ai.stream(request).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP }).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1431,7 +1440,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1453,7 +1462,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1470,7 +1479,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          return yield* Stream.runCollect(ai.stream(empty)).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(empty, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1491,6 +1500,29 @@ describe("provider package contract", () => {
     expect(languageModel.kind).toBe("language")
     expect(languageModel.api.name).toBe("acp-stdio")
     expect(languageModel.api.kind).toBe("language")
+    // The api is the **raw** protocol-bearing record, not a branded view: the
+    // host runs its own `@opencode/ai` instance and can only unwrap a view
+    // carrying its own Symbol, so a view (no `protocol` key) dies at
+    // initialisation with provider.no-route. Assert the record the host's
+    // `isRecord` fallback accepts, transport included - a wrong or missing
+    // transport must fail here, not on the first user turn.
+    const api = languageModel.api as unknown as {
+      readonly protocol: { readonly id: string; readonly body: { readonly from: unknown }; readonly stream: { readonly event: unknown } }
+      readonly transport: { readonly id: string; readonly prepare: unknown; readonly execute: unknown }
+      readonly path: string
+      readonly with: unknown
+    }
+    expect(api.protocol.id).toBe("acp")
+    expect(typeof api.protocol.body.from).toBe("function")
+    expect(api.transport.id).toBe("acp-stdio/transport")
+    expect(typeof api.transport.prepare).toBe("function")
+    expect(typeof api.transport.execute).toBe("function")
+    expect(api.path).toBe("/")
+    expect(typeof api.with).toBe("function")
+    // Each call rebuilds the record (settings are closed over): two models
+    // must not share an api instance.
+    const other = model("claude-sonnet-5", fakeSettings())
+    expect(other.api).not.toBe(languageModel.api)
   })
 
   test("invalid settings throw a ProviderConfigurationError, not an AIError", () => {

@@ -34,6 +34,15 @@ import {
 } from "@opencode/ai/effect"
 import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
 
+/**
+ * Dying HTTP middleware, passed to every `ai.stream` below.
+ *
+ * Note: the ACP transport does no HTTP: it never calls the executor this
+ * middleware wraps, and if a regression ever routes a request through it,
+ * the turn dies loudly here instead of silently fetching the placeholder.
+ */
+const NO_HTTP = () => Effect.die("the ACP transport does no HTTP")
+
 import { closeCachedAgents } from "../src/adapters/opencode-transport.js"
 import type { AcpEvent } from "../src/core/types.js"
 import { model } from "../src/index.js"
@@ -125,7 +134,7 @@ describe("cancelling a slow turn, through the real route", () => {
         Effect.gen(function* () {
           // `Stream.take(2)`: the `step-start` and the `reasoning-start` are
           // consumed, then we abandon - exactly what the TUI does on `Esc`.
-          return yield* Stream.runCollect(ai.stream(request).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP }).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -168,7 +177,7 @@ describe("cancelling a slow turn, through the real route", () => {
       await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            return yield* Stream.runCollect(ai.stream(request).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
+            return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP }).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
           }),
         ).pipe(Effect.result),
       )
@@ -188,7 +197,7 @@ describe("cancelling a slow turn, through the real route", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -214,7 +223,7 @@ describe("cancelling a slow turn, through the real route", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
+          return yield* Stream.runCollect(ai.stream(request, { http: NO_HTTP })).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
