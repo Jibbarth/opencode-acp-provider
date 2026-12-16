@@ -35,9 +35,8 @@
  */
 
 import { Effect, Scope, Stream } from "effect"
-import { Api } from "@opencode/ai/internal"
-import { AIError, InvalidRequestError, LanguageModel, ProviderID, ProviderInternalError } from "@opencode/ai/effect"
-import type { LLMRequest } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, ModelID, ProviderID, ProviderInternalError } from "@opencode/ai/effect"
+import type { LanguageModel, LLMRequest } from "@opencode/ai/effect"
 
 import { AcpAgentError, createAcpAgent } from "../acp/agent.js"
 import type {
@@ -621,12 +620,12 @@ const toFrameError = (error: unknown, settings: AcpProviderSettings): AIError =>
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * The transport shapes this file hands to `Api.http`.
+ * The transport shapes this file hands to the host executor.
  *
  * Note: `@opencode/ai` 2.5 does not export its `Transport` types publicly, so
  * they are spelled out here structurally - `prepare` only reads `body`, and
- * `execute` only returns `frames`. `Api.http` (from `@opencode/ai/internal`, the
- * only export of it in 2.5.1) checks the rest at the call site.
+ * `execute` only returns `frames`. The executor reaches them through the raw
+ * api record `makeModel` builds (duck-typed, as the live shape always was).
  */
 interface TransportPrepareInput {
   readonly body: AcpBody
@@ -817,8 +816,19 @@ const execute = (
     return { frames }
   })
 
+/** The transport shape the host executor drives (see `TransportPrepareInput`). */
+export interface AcpTransport {
+  readonly id: string
+  readonly prepare: (input: TransportPrepareInput) => Effect.Effect<AcpPrepared, AIError>
+  readonly execute: (
+    prepared: AcpPrepared,
+    request: LLMRequest,
+    runtime: TransportRuntime,
+  ) => Effect.Effect<TransportExecution, AIError, Scope.Scope>
+}
+
 /** The transport, closed over its settings (the api is rebuilt for each model). */
-export const makeTransport = (settings: AcpProviderSettings) => ({
+export const makeTransport = (settings: AcpProviderSettings): AcpTransport => ({
   id: `${ROUTE_ID}/transport`,
   prepare,
   execute: (prepared: AcpPrepared, request: LLMRequest, runtime: TransportRuntime) =>
@@ -830,8 +840,19 @@ export const makeTransport = (settings: AcpProviderSettings) => ({
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Builds the `LanguageModel` for one model id: protocol + transport as an
- * `Api.http` record, viewed through `LanguageModel.make`.
+ * Builds the `LanguageModel` for one model id: protocol + transport as the
+ * raw record lifted verbatim from the pre-2.5 live shape (base commit
+ * `9ade6de`), carried as `model.api`.
+ *
+ * Note: deliberately NOT `LanguageModel.make`. That helper views the api
+ * behind a module-local `Symbol("opencode.ai.api")`; the host runs its own
+ * `@opencode/ai` instance (the plugin's `node_modules` copy is a different
+ * module there), so its `internal()` cannot unwrap our Symbol and the shown
+ * view carries no `protocol` for its `isRecord` fallback - every turn dies
+ * with "The acp-stdio API was not built by Api.http or Api.make". The raw
+ * record below bears `protocol`, which is exactly that fallback, and is the
+ * shape the live checkout has always run on 2.5 hosts. No `Api.http` import
+ * is needed for it.
  *
  * Note: the placeholder baseURL is mandatory - the 2.5 executor refuses a
  * model without one, and the ACP transport never calls it.
@@ -841,14 +862,23 @@ export const makeModel = (settings: AcpProviderSettings, modelID: string): Langu
   // lets `systemSuffix` reach `body.from` with no global state.
   const protocol = makeProtocol(settings)
   const transport = makeTransport(settings)
-  const api = Api.http({
+  const api = {
     name: ROUTE_ID,
-    kind: "language",
+    kind: "language" as const,
     protocol,
     path: "/",
+    baseURL: PLACEHOLDER_BASE_URL,
     transport,
-  }).with({ baseURL: PLACEHOLDER_BASE_URL })
-  return LanguageModel.make({ id: modelID, provider: providerIdOf(settings), api })
+    compact: undefined,
+    with: () => api,
+  }
+  return {
+    kind: "language",
+    id: ModelID.make(modelID),
+    provider: providerIdOf(settings),
+    api,
+    auth: { type: "none" },
+  } as LanguageModel
 }
 
 /** The reducer's state, re-exported so the tests only import the adapter. */

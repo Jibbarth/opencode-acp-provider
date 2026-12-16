@@ -24,6 +24,22 @@ import type { RawProviderSettings } from "./settings.js"
 export type ModelContract = (modelID: string, settings: RawProviderSettings) => LanguageModel
 
 /**
+ * The provider-package contract, as OpenCode consumes it.
+ *
+ * Note: `@opencode/ai` 2.5.1 does not export its `ProviderPackage.Definition`
+ * type (it did in 2.2.x, when this check imported it), so the shape is spelled
+ * out here: annotating `model` with it keeps drift in our own signature a
+ * compile error. Drift in the SDK's expected signature itself is covered by
+ * `verify:package` and the end-to-end suite, not by the compiler.
+ */
+export type ProviderPackageContract = {
+  readonly model: (
+    modelID: string,
+    settings: Readonly<Record<string, unknown>>,
+  ) => LanguageModel
+}
+
+/**
  * Builds the `LanguageModel` of an ACP agent model.
  *
  * Note: the api is rebuilt **on every call**. It carries the settings (the
@@ -52,3 +68,12 @@ export const model: ModelContract = (modelID, settings) => {
   }
   return makeModel(parsed.value, modelID)
 }
+
+/**
+ * **Compile-time** check of the provider package contract: the only place a
+ * drift of that contract can be caught. Otherwise it is invisible - a cheerful
+ * OpenCode server would load the module, find no `model`, and fail on the first
+ * chat.
+ */
+const _contract: ProviderPackageContract = { model }
+void _contract

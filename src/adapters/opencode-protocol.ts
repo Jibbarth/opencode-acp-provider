@@ -1015,7 +1015,31 @@ export const fromRequest = (
  * once and for all in `Route.make`. Since the route itself is rebuilt on every
  * call to `model()`, coherence is guaranteed by construction, not by convention.
  */
-export const makeProtocol = (settings: AcpProviderSettings) => ({
+/**
+ * The protocol shape the 2.5 host executor drives.
+ *
+ * Note: `@opencode/ai` 2.5.1 does not export its `Protocol` type, so the shape
+ * is spelled out here - annotating `makeProtocol` with it keeps drift in our
+ * own `body.from`/`stream` a compile error. Drift in the SDK's own field
+ * names cannot be tracked this way; the end-to-end suite covers that.
+ */
+export interface AcpProtocol {
+  readonly id: string
+  readonly body: {
+    readonly from: (request: LLMRequest) => Effect.Effect<AcpBody, AIError>
+  }
+  readonly stream: {
+    readonly event: Schema.Codec<AcpFrame, string>
+    readonly initial: (request: LLMRequest) => ReducerState
+    readonly step: (
+      state: ReducerState,
+      event: AcpFrame,
+    ) => Effect.Effect<readonly [ReducerState, readonly StreamEvent[]], AIError>
+    readonly onHalt: (state: ReducerState) => Effect.Effect<readonly StreamEvent[], AIError>
+  }
+}
+
+export const makeProtocol = (settings: AcpProviderSettings): AcpProtocol => ({
     id: PROTOCOL_ID,
     body: {
       from: (request: LLMRequest) => fromRequest(request, settings),
