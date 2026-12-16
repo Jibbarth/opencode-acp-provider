@@ -57,6 +57,7 @@ import type {
 } from "../core/types.js"
 import { agentKey } from "../settings.js"
 import type { AcpProviderSettings } from "../settings.js"
+import { appendLog } from "./plugin-log.js"
 import { toolLoop } from "./tool-loop.js"
 
 /** The protocol's id, visible in `@opencode/ai` diagnostics. */
@@ -1057,6 +1058,11 @@ const protocolEvents = (events: readonly ReducerEvent[]): Effect.Effect<readonly
   const output: LLMEvent[] = []
   for (const event of events) {
     if (event.type === "provider-error") {
+      // A provider-error aborts the turn with an empty assistant message; the
+      // only other record is OpenCode's wrapped cause. Log the real message
+      // here so the plugin's own log names the cause without the wrapper
+      // (observed 2026-12-15: three parse failures, all invisible here).
+      appendLog(`[acp-connector] provider-error: ${event.message}\n`)
       const cause = new AcpResponseError(event.message)
       return Effect.fail(new AIError({ reason: new ProviderInternalError({ message: event.message, cause }) }))
     }

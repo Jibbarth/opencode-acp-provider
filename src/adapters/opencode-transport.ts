@@ -588,10 +588,21 @@ const turnCancellation = Effect.acquireRelease(
  * turn would fail with "Invalid acp/acp-stdio stream event" - a message
  * mentioning neither the tool nor the agent.
  */
-const toFrame = (event: AcpEvent): string =>
-  JSON.stringify(
-    event.type === "tool" ? { ev: { ...event, input: event.input ?? {} } } satisfies AcpFrame : { ev: event } satisfies AcpFrame,
-  )
+const toFrame = (event: AcpEvent): string => {
+  // JSON.stringify keeps null but drops undefined, and the frame schema's
+  // optional numbers/strings reject null. Producers coalesce, but an agent
+  // that reports null for an optional field must not abort the turn here too:
+  // strip null-valued keys from usage/permission events as a safety net.
+  const ev: AcpEvent =
+    event.type === "usage" && event.kind === "turn"
+      ? { ...event, ...(event.input == null ? { input: undefined } : {}), ...(event.output == null ? { output: undefined } : {}), ...(event.total == null ? { total: undefined } : {}), ...(event.reasoning == null ? { reasoning: undefined } : {}), ...(event.cacheRead == null ? { cacheRead: undefined } : {}), ...(event.cacheWrite == null ? { cacheWrite: undefined } : {}) }
+      : event.type === "permission" && event.selectedOptionId == null && "selectedOptionId" in event
+        ? { ...event, selectedOptionId: undefined }
+        : event.type === "tool"
+          ? { ...event, input: event.input ?? {} }
+          : event
+  return JSON.stringify({ ev } satisfies AcpFrame)
+}
 
 /**
  * Turns an exception of the ACP generator into an `AIError` (an aborted frame,
@@ -710,20 +721,37 @@ export const makeTransport = (
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** The complete route, ready to produce a `LanguageModel`. */
-export const makeRoute = (settings: AcpProviderSettings): Route<AcpBody, AcpPrepared, undefined> =>
-  Route.make({
+export const makeRoute = (settings: AcpProviderSettings): Route<AcpBody, AcpPrepared, undefined> => {
+  // The protocol is built **here**, hence with the settings: that is what
+  // lets `systemSuffix` reach `body.from` with no global state.
+  const protocol = makeProtocol(settings)
+  const transport = makeTransport(settings)
+  const route = Route.make({
     id: ROUTE_ID,
     provider: providerIdOf(settings),
-    // The protocol is built **here**, hence with the settings: that is what
-    // lets `systemSuffix` reach `body.from` with no global state.
-    protocol: makeProtocol(settings),
+    protocol,
     // Mandatory placeholder - see `PLACEHOLDER_BASE_URL`.
     endpoint: Endpoint.path("/", { baseURL: PLACEHOLDER_BASE_URL }),
     // stdio: neither token nor header. `Auth.none` explicitly says "no HTTP
     // authentication" rather than leaving it looking missing.
     auth: Auth.none,
-    transport: makeTransport(settings),
+    transport,
   }).with({ compact: undefined })
+  // Local compatibility patch for OpenCode 2.5 hosts: the 2.5 runtime reads
+  // `api` on the returned LanguageModel and requires an Api.make-shaped
+  // record (protocol present). The ACP transport never calls this URL.
+  const api = {
+    name: ROUTE_ID,
+    kind: "language" as const,
+    protocol,
+    path: "/",
+    baseURL: PLACEHOLDER_BASE_URL,
+    transport,
+    compact: undefined,
+    with: () => api,
+  }
+  return { ...route, api } as Route<AcpBody, AcpPrepared, undefined>
+}
 
 /** The reducer's state, re-exported so the tests only import the adapter. */
 export type { ReducerState }

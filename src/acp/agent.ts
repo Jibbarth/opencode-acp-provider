@@ -224,8 +224,8 @@ export const updateToEvents = (update: acp.SessionUpdate): AcpEvent[] => {
       return update.plan.type === "items" ? [{ type: "plan", entries: update.plan.entries }] : []
     case "usage_update":
       // Context window, not turn cost: the two semantics are now two distinct
-      // `usage` variants (see `core/types.ts`).
-      return [{ type: "usage", kind: "context", used: update.used }]
+      // `usage` variants (see `core/types.ts`). A null window is no window.
+      return update.used == null ? [] : [{ type: "usage", kind: "context", used: update.used }]
     default:
       return []
   }
@@ -246,9 +246,11 @@ export const updateToEvents = (update: acp.SessionUpdate): AcpEvent[] => {
 const toUsageEvent = (usage: acp.Usage): AcpEvent => ({
   type: "usage",
   kind: "turn",
-  input: usage.inputTokens,
-  output: usage.outputTokens,
-  total: usage.totalTokens,
+  // Null must not reach the frame: JSON.stringify keeps null but drops
+  // undefined, and the frame schema's numbers reject null.
+  ...(usage.inputTokens == null ? {} : { input: usage.inputTokens }),
+  ...(usage.outputTokens == null ? {} : { output: usage.outputTokens }),
+  ...(usage.totalTokens == null ? {} : { total: usage.totalTokens }),
   ...(usage.thoughtTokens == null ? {} : { reasoning: usage.thoughtTokens }),
   ...(usage.cachedReadTokens == null ? {} : { cacheRead: usage.cachedReadTokens }),
   ...(usage.cachedWriteTokens == null ? {} : { cacheWrite: usage.cachedWriteTokens }),
@@ -298,6 +300,7 @@ const createSession = (
   session: acp.ActiveSession,
   permissionSinks: Map<string, PermissionSink>,
   isDead: () => boolean,
+  stderrTailOf: () => string,
 ): AcpSession => {
   // `configOptions` evolve over the session's life, so the **last raw capture**
   // returned by the agent is kept and `parseInventory` (a pure function)
@@ -445,11 +448,15 @@ const createSession = (
           // tell a crash from a refusal. Here the process is visible, and the
           // message says the turn stopped partway and was not run again.
           const detail = error instanceof Error ? error.message : String(error)
+          // The agent's stderr tail is the only reliable "why" (observed
+          // 2026-12-15: `model muse-ember-1.1 does not exist` arrived with no
+          // hint of its origin). It is empty when the agent wrote nothing.
+          const tail = stderrTailOf()
           yield {
             type: "error",
             message: isDead()
-              ? `${detail} - the agent's process is gone, so the turn was interrupted and not replayed. Send the message again.`
-              : detail,
+              ? `${detail} - the agent's process is gone, so the turn was interrupted and not replayed. Send the message again.${tail}`
+              : `${detail}${tail}`,
           }
           // A stream that stops without `done` fails the `@opencode/ai` chain
           // with "The provider response ended unexpectedly.", so the turn is
@@ -738,7 +745,7 @@ export const createAcpAgent = async (options: AcpAgentOptions): Promise<AcpAgent
     const active = await connection.agent
       .buildSession(openOptions.cwd ?? options.cwd ?? process.cwd())
       .start()
-    return createSession(connection, active, permissionSinks, isDead)
+    return createSession(connection, active, permissionSinks, isDead, tailOf)
   }
 
   // The inventory lives in the `session/new` response: a throwaway session is

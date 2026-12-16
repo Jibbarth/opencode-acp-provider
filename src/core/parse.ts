@@ -158,6 +158,66 @@ const embeddedObjects = (raw: string): string[] => {
   return found
 }
 
+/**
+ * Repairs the one malformation agents make most: raw control characters
+ * (newlines, tabs, carriage returns) inside a JSON string.
+ *
+ * JSON forbids them unescaped, so an agent that inlines a heredoc or a
+ * multiline shell command into an `arguments` string produces text that
+ * `JSON.parse` rejects outright: the whole candidate is lost, and the
+ * turn dies with "no JSON object ... was found" even though the object is
+ * visibly there (observed 2026-12-15, `python3 - <<'PY'` heredoc in a
+ * tool call). Escaping the raw characters inside strings restores the
+ * object without changing any already-valid input: valid JSON passes
+ * through the strict parse first, so the repair only ever runs on text
+ * that strict parsing already rejected.
+ */
+const repairControlCharacters = (candidate: string): string => {
+  let out = ""
+  let inString = false
+  let escaped = false
+  for (const char of candidate) {
+    if (!inString) {
+      if (char === '"') inString = true
+      out += char
+      continue
+    }
+    if (escaped) {
+      escaped = false
+      out += char
+      continue
+    }
+    if (char === "\\") {
+      escaped = true
+      out += char
+      continue
+    }
+    if (char === '"') {
+      inString = false
+    } else if (char === "\n") {
+      out += "\\n"
+      continue
+    } else if (char === "\r") {
+      out += "\\r"
+      continue
+    } else if (char === "\t") {
+      out += "\\t"
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
+/** Parses a candidate, retrying once after the control-character repair. */
+const parseCandidate = (candidate: string): unknown => {
+  try {
+    return JSON.parse(candidate)
+  } catch {
+    return JSON.parse(repairControlCharacters(candidate))
+  }
+}
+
 /** Contents of ``` fenced blocks, with or without a language hint. */
 const fencedBlocks = (raw: string): string[] => {
   const found: string[] = []
@@ -283,7 +343,7 @@ export const parseAgentOutput = (
   for (const candidate of candidates(raw)) {
     let value: unknown
     try {
-      value = JSON.parse(candidate)
+      value = parseCandidate(candidate)
     } catch {
       // Next candidate: prose around an object need not be JSON.
       continue

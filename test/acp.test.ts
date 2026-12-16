@@ -18,7 +18,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { createAcpAgent, AcpAgentError } from "../src/acp/agent.js"
+import { createAcpAgent, AcpAgentError, updateToEvents } from "../src/acp/agent.js"
 import { parseInventory, shortenModeId } from "../src/core/models.js"
 import { parseAgentOutput } from "../src/core/parse.js"
 import { renderRequest } from "../src/core/prompt.js"
@@ -537,6 +537,18 @@ describe("usage", () => {
     } finally {
       await local.close()
     }
+  })
+
+  test("null usage fields never reach the event stream", async () => {
+    // JSON.stringify keeps null but drops undefined, and the frame schema
+    // rejects null numbers. An agent reporting null token counts must not
+    // abort the turn at frame decode.
+    const nulled = updateToEvents({
+      sessionUpdate: "usage_update",
+      used: null as unknown as number,
+      size: 200_000,
+    })
+    expect(nulled).toEqual([])
   })
 
   test("an agent reporting no usage emits no such event", async () => {

@@ -155,6 +155,32 @@ describe("parseAgentOutput - substantive validation", () => {
     expect(failure('{"type":"text","text":')).toContain("no JSON object")
   })
 
+  test("a heredoc with raw newlines inside the arguments is repaired, not lost", () => {
+    // Observed 2026-12-15: the agent inlines `python3 - <<'PY'` with literal
+    // newlines in the `command` string. Strict JSON forbids them; the repair
+    // escapes them, so the tool call survives instead of aborting the turn.
+    const raw = '{"type":"tool","name":"bash","arguments":{"command":"python3 - <<\'PY\'\nimport json\nprint(1)\nPY"}}'
+    expect(output(raw, [READ, BASH])).toEqual({
+      type: "tool",
+      name: "bash",
+      arguments: { command: "python3 - <<'PY'\nimport json\nprint(1)\nPY" },
+    })
+  })
+
+  test("a tab inside a string is repaired too", () => {
+    expect(output('{"type":"text","text":"a\tb"}')).toEqual({ type: "text", text: "a\tb" })
+  })
+
+  test("already-valid escaped newlines are untouched by the repair", () => {
+    expect(output('{"type":"text","text":"a\\nb"}')).toEqual({ type: "text", text: "a\nb" })
+  })
+
+  test("a truncated object stays an error even after repair", () => {
+    expect(failure('{"type":"tool","name":"bash","arguments":{"command":"abc')).toContain(
+      "no JSON object",
+    )
+  })
+
   test("an unknown type is an error naming what it found", () => {
     const message = failure('{"type":"response","text":"pong"}')
     expect(message).toContain("response")

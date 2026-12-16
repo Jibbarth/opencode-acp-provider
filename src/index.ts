@@ -58,7 +58,15 @@ export const model: ModelContract = (modelID, settings) => {
     const id = typeof settings.provider === "string" ? settings : { provider: undefined }
     throw new ProviderConfigurationError({ provider: providerIdOf(id), message: parsed.message })
   }
-  return makeRoute(parsed.value).model({ id: modelID })
+  const route = makeRoute(parsed.value)
+  const languageModel = route.model({ id: modelID })
+  // Local compatibility patch for OpenCode 2.5 hosts: the 2.5 runtime reads
+  // `api` on the returned LanguageModel and requires a record built like
+  // Api.make's (protocol present); models built with the pinned 2.2.6 SDK
+  // carry no `api`. The ACP transport never calls the placeholder URL.
+  const withApi = languageModel as unknown as Record<string, unknown>
+  if (withApi["api"] === undefined) withApi["api"] = (route as unknown as Record<string, unknown>)["api"]
+  return languageModel
 }
 
 /**
