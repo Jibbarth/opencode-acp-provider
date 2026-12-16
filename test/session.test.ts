@@ -28,14 +28,14 @@ import { fileURLToPath } from "node:url"
 
 import { Effect, Result, Stream } from "effect"
 import {
-  ai, type LLMRequest,
+  AI, ai, type LLMRequest,
   Message,
   SystemPart,
   ToolCallPart,
   ToolEntry,
   ToolResultPart,
 } from "@opencode/ai/effect"
-import type { LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
 
 import {
   DEFAULT_MAX_SESSIONS,
@@ -60,7 +60,6 @@ import {
   closeCachedAgents,
   countRetainedSessions,
 } from "../src/adapters/opencode-transport.js"
-import type { AcpPrepared } from "../src/adapters/opencode-transport.js"
 import { model } from "../src/index.js"
 import { parseSettings } from "../src/settings.js"
 import type { AcpProviderSettings } from "../src/settings.js"
@@ -1008,27 +1007,21 @@ const fakeSettings = (
   return parsed.value
 }
 
-/** A `TransportRuntime` that is never called: the ACP transport does no HTTP. */
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
 /** The prompts deposited by the fake agent, in the order received. */
 const readPrompts = async (file: string): Promise<readonly string[]> =>
   (await readFile(file, "utf8")).split(SEPARATOR).slice(1).map((part) => part.replace(/^\n/, "").replace(/\n$/, ""))
 
-/** Runs an end-to-end turn and returns its `LLMEvent`s. */
+/** Runs an end-to-end turn and returns its `StreamEvent`s. */
 const runTurn = async (
-  settings: AcpProviderSettings,
-  modelID: string,
+  _settings: AcpProviderSettings,
+  _modelID: string,
   request: LLMRequest,
-): Promise<readonly LLMEvent[]> => {
-  const languageModel = model(modelID, settings)
-  const route = languageModel.route
+): Promise<readonly StreamEvent[]> => {
   const outcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const body = yield* route.body.from(request)
-        const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-        return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+        return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
       }),
     ).pipe(Effect.result),
   )
@@ -1401,7 +1394,7 @@ describe("end to end: the fresh mode stays the default and replays everything", 
     // Same settings, except the directory: the agent is another one, so the
     // session is fresh and the whole history goes out again.
     const other: AcpProviderSettings = { ...settings, cwd: otherDir }
-    await runTurn(other, "gpt-5.6-terra", requestOf(languageModel, TOUR_2))
+    await runTurn(other, "gpt-5.6-terra", requestOf(model("gpt-5.6-terra", other), TOUR_2))
 
     const prompts = await readPrompts(file)
     expect(prompts).toHaveLength(2)

@@ -10,7 +10,7 @@
  *    not a `TypeError` inside the OpenCode server;
  * 3. **end to end** - the real route, built by `model(...)`, against
  *    `test/fake-acp.ts` spawned as a real subprocess. This is the only level
- *    that proves the `LLMEvent` sequence is accepted by the real pipeline: a
+ *    that proves the `StreamEvent` sequence is accepted by the real pipeline: a
  *    malformed sequence fails with "The provider response ended
  *    unexpectedly.", indistinguishable from a truncation.
  */
@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url"
 import { Effect, Result, Stream } from "effect"
 import { Usage } from "@opencode/ai/effect"
 import {
-  ai, type LLMRequest,
+  AI, ai, type LLMRequest,
   Message,
   ProviderConfigurationError,
   ProviderInternalError,
@@ -34,12 +34,11 @@ import {
   ToolEntry,
   ToolResultPart,
 } from "@opencode/ai/effect"
-import type { LLMEvent, LanguageModel } from "@opencode/ai/effect"
+import type { StreamEvent, LanguageModel } from "@opencode/ai/effect"
 
 import { AcpResponseError, halt, initialState, reduce } from "../src/adapters/opencode-protocol.js"
 import type { ReducerEvent, ReducerState } from "../src/adapters/opencode-protocol.js"
 import { acquireAgent, closeCachedAgents, forgetAgent } from "../src/adapters/opencode-transport.js"
-import type { AcpPrepared } from "../src/adapters/opencode-transport.js"
 import type { AcpEvent } from "../src/core/types.js"
 import { renderRequest } from "../src/core/prompt.js"
 import { model } from "../src/index.js"
@@ -141,13 +140,12 @@ const first = <T extends ReducerEvent["type"]>(
  * `Effect.succeed` would hide the day someone wires a real HTTP endpoint by
  * accident.
  */
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. The reducer, pure
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe("AcpEvent -> LLMEvent reducer", () => {
+describe("AcpEvent -> StreamEvent reducer", () => {
   test("the text is buffered, then rendered as a single block at the done", () => {
     // Note: **a deliberate behaviour change.** The text is no longer streamed
     // delta by delta: it cannot be, since until the whole answer has been read
@@ -563,7 +561,7 @@ describe("AcpEvent -> LLMEvent reducer", () => {
     })
   })
 
-  test("a permission is counted but produces no LLMEvent", () => {
+  test("a permission is counted but produces no StreamEvent", () => {
     const { state, events } = replay([
       {
         type: "permission",
@@ -882,26 +880,20 @@ const buildRequest = (languageModel: LanguageModel, userText: string): LLMReques
   })
 
 /**
- * Runs a request end to end and returns the `LLMEvent`s **without** an
+ * Runs a request end to end and returns the `StreamEvent`s **without** an
  * initialisation failure, exactly as OpenCode's core does.
  */
 const runTurn = async (
-  settings: AcpProviderSettings,
-  modelID: string,
+  _settings: AcpProviderSettings,
+  _modelID: string,
   request: LLMRequest,
-): Promise<LLMEvent[]> => {
-  const languageModel = model(modelID, settings)
-  // `@opencode/ai` types `LanguageModel.route` as `AnyRoute`: that is the erased
-  // view it exposes, so `body`/`prepared` are opaque at this level. The same
-  // path as `compileRequest` is taken: `body.from`, then `prepareTransport`,
-  // then `streamPrepared`.
-  const route = languageModel.route
+): Promise<StreamEvent[]> => {
+  // `ai.stream` is the pipeline the host drives: protocol `body.from`, the
+  // transport, and the event validation, over the real `@opencode/ai` service.
   const outcome = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const body = yield* route.body.from(request)
-        const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-        return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+        return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
       }),
     ).pipe(Effect.result),
   )
@@ -1130,7 +1122,7 @@ describe("end to end: the real route against the ACP agent", () => {
     // Note: **the test that carries the value of this mechanism.** The fake agent
     // produces `core/prompt.ts`'s output contract - a single JSON `text` - and the
     // reducer turns it into a `tool-call` that **OpenCode** will execute. That is
-    // the whole mechanism: prompt -> parse -> `LLMEvent` -> OpenCode loop.
+    // the whole mechanism: prompt -> parse -> `StreamEvent` -> OpenCode loop.
     const settings = fakeSettings()
     const languageModel = model("gpt-5.6-terra", settings)
     const request = buildRequest(languageModel, "TOOL_PROPOSAL")
@@ -1166,12 +1158,9 @@ describe("end to end: the real route against the ACP agent", () => {
     const languageModel = model("gpt-5.6-terra", settings)
     const request = buildRequest(languageModel, "hello")
 
-    const route = languageModel.route
     const outcome = await Effect.runPromise(
       Effect.scoped(Effect.gen(function* () {
-        const body = yield* route.body.from(request)
-        const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-        return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+        return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
       })).pipe(Effect.result),
     )
     expect(Result.isFailure(outcome)).toBe(true)
@@ -1270,12 +1259,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-          return yield* Stream.runCollect(
-            route.streamPrepared(prepared, request, NO_HTTP).pipe(Stream.take(2)),
-          )
+          return yield* Stream.runCollect(ai.stream(request).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1377,10 +1361,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-          return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1396,18 +1377,13 @@ describe("end to end: the real route against the ACP agent", () => {
 
   test("a model the agent does not offer fails naming the accepted values", async () => {
     const settings = fakeSettings()
-    const languageModel = model("gpt-5.6-terra", settings)
-    const request = buildRequest(languageModel, "PING")
-    // The request is built with one model, then another is asked for: it is
-    // `execute` that applies the request's model (`set_config_option`).
+    // The request asks for a model the agent does not offer: it is `execute`
+    // that applies the request's model (`set_config_option`).
+    const request = buildRequest(model("not-a-model", settings), "PING")
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-          const bogus = { ...prepared, model: "not-a-model" }
-          return yield* Stream.runCollect(route.streamPrepared(bogus, request, NO_HTTP))
+          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1424,10 +1400,7 @@ describe("end to end: the real route against the ACP agent", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(empty)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, empty)
-          return yield* Stream.runCollect(route.streamPrepared(prepared, empty, NO_HTTP))
+          return yield* Stream.runCollect(ai.stream(empty)).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -1441,13 +1414,13 @@ describe("end to end: the real route against the ACP agent", () => {
 // 4. The provider package contract
 // ─────────────────────────────────────────────────────────────────────────────
 describe("provider package contract", () => {
-  test("model(id, settings) returns a LanguageModel attached to the route", () => {
+  test("model(id, settings) returns a LanguageModel on the ACP api", () => {
     const languageModel = model("claude-sonnet-5", fakeSettings())
     expect(String(languageModel.id)).toBe("claude-sonnet-5")
     expect(String(languageModel.provider)).toBe("acp")
-    expect(languageModel.route.id).toBe("acp-stdio")
-    expect(languageModel.route.protocol).toBe("acp")
-    expect(languageModel.route.transport.id).toBe("acp-stdio/transport")
+    expect(languageModel.kind).toBe("language")
+    expect(languageModel.api.name).toBe("acp-stdio")
+    expect(languageModel.api.kind).toBe("language")
   })
 
   test("invalid settings throw a ProviderConfigurationError, not an AIError", () => {
@@ -1518,7 +1491,7 @@ describe("provider package contract", () => {
     }
     expect(satisfiesTilde(ours["version"], wanted)).toBe(true)
     expect(hostDeps["@opencode/ai"]).toBe(ours["version"])
-    // `@opencode/schema` must follow: that is where `LLMEvent` and `Usage` come
+    // `@opencode/schema` must follow: that is where `StreamEvent` and `Usage` come
     // from, and both packages are resolved through the same path.
     const schema = await read("../node_modules/@opencode/schema/package.json")
     expect(schema["version"]).toBe(hostDeps["@opencode/schema"])

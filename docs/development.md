@@ -38,8 +38,8 @@ to the version `@opencode/ai` was built against. Ranges (`^`) everywhere else;
 
 | Package | Version | Why |
 | --- | --- | --- |
-| `@opencode/ai`, `@opencode/schema` | `~2.2.6` | Same minor line as the CLI; see above |
-| `@opencode/plugin` | `~2.2.6` | Same minor line as the CLI that loads the plugin |
+| `@opencode/ai`, `@opencode/schema` | `~2.5.1` | Same minor line as the CLI; see above |
+| `@opencode/plugin` | `~2.5.1` | Same minor line as the CLI that loads the plugin |
 | `effect` | `4.1.0` exact | Must match `@opencode/ai`'s copy |
 | `@agentclientprotocol/sdk` | `^1.7.0` | The ACP protocol |
 | `zod` | `^4.6.5` | Never imported directly; satisfies the ACP SDK's peer dependency |

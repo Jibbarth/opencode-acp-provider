@@ -39,9 +39,8 @@
  */
 
 import { Effect, Schema } from "effect"
-import { Protocol } from "@opencode/ai/route"
 import { AIError, ProviderInternalError, Usage } from "@opencode/ai/effect"
-import type { FinishReason, LLMEvent, LLMRequest } from "@opencode/ai/effect"
+import type { FinishReason, LLMRequest, StreamEvent } from "@opencode/ai/effect"
 
 import { parseAgentOutput } from "../core/parse.js"
 import type { AgentOutput } from "../core/parse.js"
@@ -75,44 +74,8 @@ export interface AcpBody {
   readonly request: NormalizedRequest
 }
 
-const normalizedToolSchema = Schema.Struct({
-  name: Schema.String,
-  description: Schema.String,
-  schema: Schema.Unknown,
-  // Declared, otherwise the codec **strips** the key when decoding the body and
-  // the adapter would lose a namespaced tool's namespace - half of the name
-  // OpenCode's runtime indexes its registry under.
-  namespace: Schema.optional(Schema.String),
-})
-
-const normalizedMessageSchema = Schema.Union([
-  Schema.Struct({ role: Schema.Literal("user"), text: Schema.String }),
-  Schema.Struct({ role: Schema.Literal("assistant"), text: Schema.String }),
-  Schema.Struct({
-    role: Schema.Literal("tool"),
-    id: Schema.String,
-    name: Schema.String,
-    output: Schema.String,
-  }),
-])
-
-/**
- * The body schema.
- *
- * Note: a tool result is very often a JSON object, so its schema is `unknown`
- * rather than a string. Constraining it to a string would make `compileRequest`
- * fail on the first file read, before the agent is even spawned.
- */
-const bodySchema: Schema.Codec<AcpBody, unknown> = Schema.Struct({
-  model: Schema.String,
-  request: Schema.Struct({
-    system: Schema.Array(Schema.String),
-    tools: Schema.Array(normalizedToolSchema),
-    messages: Schema.Array(normalizedMessageSchema),
-    maxOutputTokens: Schema.optional(Schema.Number),
-    thinkingLevel: Schema.optional(Schema.String),
-  }),
-})
+// Note: no body schema. @opencode/ai 2.5 protocols carry no body codec; the
+// transport's `prepare` receives the `AcpBody` object `body.from` built.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Frame envelope
@@ -201,7 +164,7 @@ const acpEventSchema = Schema.Union([
  * `Schema.decodeUnknownEffect`, and a `Schema.fromJsonString` is the only way to
  * obtain a `Codec<Event, string>` with the public `Protocol` API.
  */
-const frameSchema: Schema.Codec<AcpFrame, string> = Protocol.jsonEvent(
+const frameSchema: Schema.Codec<AcpFrame, string> = Schema.fromJsonString(
   Schema.Struct({ ev: acpEventSchema }),
 )
 
@@ -294,7 +257,7 @@ export interface ReducerState {
 }
 
 /** Internal error marker, converted to an AIError at the protocol boundary. */
-export type ReducerEvent = LLMEvent | { readonly type: "provider-error"; readonly message: string }
+export type ReducerEvent = StreamEvent | { readonly type: "provider-error"; readonly message: string }
 
 /** The result of one reduction step. */
 export interface Reduction {
@@ -1028,34 +991,27 @@ export const fromRequest = (
  * once and for all in `Route.make`. Since the route itself is rebuilt on every
  * call to `model()`, coherence is guaranteed by construction, not by convention.
  */
-export const makeProtocol = (settings: AcpProviderSettings): Protocol<
-  AcpBody,
-  string,
-  AcpFrame,
-  ReducerState
-> =>
-  Protocol.make({
+export const makeProtocol = (settings: AcpProviderSettings) => ({
     id: PROTOCOL_ID,
     body: {
-      schema: bodySchema,
-      from: (request) => fromRequest(request, settings),
+      from: (request: LLMRequest) => fromRequest(request, settings),
     },
     stream: {
       event: frameSchema,
-      initial: (request) => initialStateFor(request, settings),
-      step: (state, frame) => {
+      initial: (request: LLMRequest) => initialStateFor(request, settings),
+      step: (state: ReducerState, frame: AcpFrame) => {
         const { state: next, events } = reduce(state, frame.ev)
         return Effect.map(protocolEvents(events), (output) => [next, output] as const)
       },
       // The final flush: fills in the missing `step-finish` / `finish`.
-      onHalt: (state) => protocolEvents(halt(state).events),
+      onHalt: (state: ReducerState) => protocolEvents(halt(state).events),
     },
   })
 
 export class AcpResponseError extends Error {}
 
-const protocolEvents = (events: readonly ReducerEvent[]): Effect.Effect<readonly LLMEvent[], AIError> => {
-  const output: LLMEvent[] = []
+const protocolEvents = (events: readonly ReducerEvent[]): Effect.Effect<readonly StreamEvent[], AIError> => {
+  const output: StreamEvent[] = []
   for (const event of events) {
     if (event.type === "provider-error") {
       // A provider-error aborts the turn with an empty assistant message; the

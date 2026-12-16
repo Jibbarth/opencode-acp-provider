@@ -410,12 +410,6 @@ const toProviderInfo = (raw: RawProviderInfo): Provider.Info => ({
   name: raw.name,
   activation: raw.activation,
   package: raw.package,
-  // Local compatibility patch for OpenCode 2.5 hosts: Provider.Info.empty
-  // (plugin SDK ~2.2.6) leaves `api` undefined, and the 2.5 runtime reads
-  // `api.baseURL` when initializing the route. The ACP transport never calls
-  // this URL (see PLACEHOLDER_BASE_URL in adapters/opencode-transport.ts).
-  // `api` is not in the pinned SDK's Provider.Info type: assigned via spread.
-  ...(  { api: { baseURL: "http://acp.local" } } as object  ),
   settings: { ...raw.settings },
 })
 

@@ -8,36 +8,28 @@
  *
  * Note: `model` is **synchronous** and can **fail**. An invalid configuration
  * is a `ProviderConfigurationError` thrown here, not a request `AIError`. That
- * is exactly `@opencode/ai`'s distinction (see `ProviderConfigurationError` in
- * `schema/errors.d.ts`), and the reason `parseSettings` returns a diagnostic
- * rather than throwing: the message must name the offending field.
+ * is exactly `@opencode/ai`'s distinction (see `schema/errors.d.ts`), and the
+ * reason `parseSettings` returns a diagnostic rather than throwing: the message
+ * must name the offending field.
  */
 
 import { ProviderConfigurationError } from "@opencode/ai/effect"
-import type { LanguageModel, ProviderOptions } from "@opencode/ai/effect"
-import type { ProviderPackage } from "@opencode/ai/effect"
+import type { LanguageModel } from "@opencode/ai/effect"
 
-import { makeRoute, providerIdOf } from "./adapters/opencode-transport.js"
+import { makeModel, providerIdOf } from "./adapters/opencode-transport.js"
 import { parseSettings } from "./settings.js"
-import type { AcpProviderSettings, RawProviderSettings } from "./settings.js"
-
-/** The `ProviderPackage.Definition` contract, as OpenCode consumes it. */
-export type ProviderPackageContract = ProviderPackage.Definition<
-  AcpProviderSettings,
-  ProviderOptions,
-  undefined
->
+import type { RawProviderSettings } from "./settings.js"
 
 /** The only function the OpenCode server needs to call. */
-export type ModelContract = (modelID: string, settings: RawProviderSettings) => LanguageModel<ProviderOptions, undefined>
+export type ModelContract = (modelID: string, settings: RawProviderSettings) => LanguageModel
 
 /**
  * Builds the `LanguageModel` of an ACP agent model.
  *
- * Note: the route is rebuilt **on every call**. It carries the settings (the
+ * Note: the api is rebuilt **on every call**. It carries the settings (the
  * `systemSuffix` reaches `body.from`, the policy reaches the spawn), and sharing
  * it between two providers would let one be driven by the other's configuration.
- * The cost is nil: a `Route` is only a description, and the agent itself is
+ * The cost is nil: an api record is only a description, and the agent itself is
  * cached at module level.
  *
  * Note: one module serves **every** ACP provider, which is why the provider
@@ -58,22 +50,5 @@ export const model: ModelContract = (modelID, settings) => {
     const id = typeof settings.provider === "string" ? settings : { provider: undefined }
     throw new ProviderConfigurationError({ provider: providerIdOf(id), message: parsed.message })
   }
-  const route = makeRoute(parsed.value)
-  const languageModel = route.model({ id: modelID })
-  // Local compatibility patch for OpenCode 2.5 hosts: the 2.5 runtime reads
-  // `api` on the returned LanguageModel and requires a record built like
-  // Api.make's (protocol present); models built with the pinned 2.2.6 SDK
-  // carry no `api`. The ACP transport never calls the placeholder URL.
-  const withApi = languageModel as unknown as Record<string, unknown>
-  if (withApi["api"] === undefined) withApi["api"] = (route as unknown as Record<string, unknown>)["api"]
-  return languageModel
+  return makeModel(parsed.value, modelID)
 }
-
-/**
- * **Compile-time** check of the provider package contract: the only place a
- * drift of that contract can be caught. Otherwise it is invisible - a cheerful
- * OpenCode server would load the module, find no `model`, and fail on the first
- * chat.
- */
-const _contract: ProviderPackageContract = { model }
-void _contract

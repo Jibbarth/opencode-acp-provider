@@ -27,16 +27,15 @@ import { fileURLToPath } from "node:url"
 
 import { Effect, Result, Stream } from "effect"
 import {
-  ai, type LLMRequest,
+  AI, ai, type LLMRequest,
   Message,
   SystemPart,
   ToolEntry,
 } from "@opencode/ai/effect"
-import type { LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import type { LanguageModel, StreamEvent } from "@opencode/ai/effect"
 
 import { closeCachedAgents } from "../src/adapters/opencode-transport.js"
 import type { AcpEvent } from "../src/core/types.js"
-import type { AcpPrepared } from "../src/adapters/opencode-transport.js"
 import { model } from "../src/index.js"
 import { parseSettings } from "../src/settings.js"
 import type { AcpProviderSettings } from "../src/settings.js"
@@ -45,7 +44,6 @@ const FAKE = fileURLToPath(new URL("./fake-acp.ts", import.meta.url))
 const ROOT = fileURLToPath(new URL("..", import.meta.url))
 
 /** The ACP transport never does HTTP: the executor must die loudly. */
-const NO_HTTP = { http: { execute: () => Effect.die("the ACP transport does no HTTP") } }
 
 afterAll(async () => {
   await closeCachedAgents()
@@ -125,14 +123,9 @@ describe("cancelling a slow turn, through the real route", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
           // `Stream.take(2)`: the `step-start` and the `reasoning-start` are
           // consumed, then we abandon - exactly what the TUI does on `Esc`.
-          return yield* Stream.runCollect(
-            route.streamPrepared(prepared, request, NO_HTTP).pipe(Stream.take(2)),
-          )
+          return yield* Stream.runCollect(ai.stream(request).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -146,7 +139,7 @@ describe("cancelling a slow turn, through the real route", () => {
     // 2. The stream stops cleanly, with no orphan terminal event.
     expect(Result.isSuccess(outcome)).toBe(true)
     if (Result.isFailure(outcome)) return
-    const seen: readonly LLMEvent[] = outcome.success
+    const seen: readonly StreamEvent[] = outcome.success
     expect(seen.map((event) => event.type)).toEqual(["step-start", "reasoning-start"])
     expect(seen.some((event) => event.type === "finish")).toBe(false)
 
@@ -175,12 +168,7 @@ describe("cancelling a slow turn, through the real route", () => {
       await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const route = languageModel.route
-            const body = yield* route.body.from(request)
-            const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-            return yield* Stream.runCollect(
-              route.streamPrepared(prepared, request, NO_HTTP).pipe(Stream.take(2)),
-            )
+            return yield* Stream.runCollect(ai.stream(request).pipe(Stream.take(2))).pipe(Effect.provide(AI.fetchLayer))
           }),
         ).pipe(Effect.result),
       )
@@ -200,10 +188,7 @@ describe("cancelling a slow turn, through the real route", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-          return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )
@@ -229,10 +214,7 @@ describe("cancelling a slow turn, through the real route", () => {
     const outcome = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const route = languageModel.route
-          const body = yield* route.body.from(request)
-          const prepared: AcpPrepared = yield* route.prepareTransport(body, request)
-          return yield* Stream.runCollect(route.streamPrepared(prepared, request, NO_HTTP))
+          return yield* Stream.runCollect(ai.stream(request)).pipe(Effect.provide(AI.fetchLayer))
         }),
       ).pipe(Effect.result),
     )

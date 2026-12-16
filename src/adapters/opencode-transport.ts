@@ -35,9 +35,8 @@
  */
 
 import { Effect, Scope, Stream } from "effect"
-import { Auth, Endpoint, Route } from "@opencode/ai/route"
-import type { Transport, TransportExecution, TransportRuntime } from "@opencode/ai/route"
-import { AIError, InvalidRequestError, ProviderID, ProviderInternalError } from "@opencode/ai/effect"
+import { Api } from "@opencode/ai/internal"
+import { AIError, InvalidRequestError, LanguageModel, ProviderID, ProviderInternalError } from "@opencode/ai/effect"
 import type { LLMRequest } from "@opencode/ai/effect"
 
 import { AcpAgentError, createAcpAgent } from "../acp/agent.js"
@@ -619,8 +618,26 @@ const toFrameError = (error: unknown, settings: AcpProviderSettings): AIError =>
 // The transport
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The transport shapes this file hands to `Api.http`.
+ *
+ * Note: `@opencode/ai` 2.5 does not export its `Transport` types publicly, so
+ * they are spelled out here structurally - `prepare` only reads `body`, and
+ * `execute` only returns `frames`. `Api.http` (from `@opencode/ai/internal`, the
+ * only export of it in 2.5.1) checks the rest at the call site.
+ */
+interface TransportPrepareInput {
+  readonly body: AcpBody
+}
+interface TransportExecution {
+  readonly frames: Stream.Stream<string, AIError>
+}
+interface TransportRuntime {
+  readonly http: unknown
+}
+
 /** `prepare`: the body already rendered by the protocol, validated before any spawn. */
-const prepare = (input: Transport.TransportPrepareInput<AcpBody>): Effect.Effect<AcpPrepared, AIError> => {
+const prepare = (input: TransportPrepareInput): Effect.Effect<AcpPrepared, AIError> => {
   const body = input.body
   if (body.request.messages.length === 0) {
     // A turn with no message is an upstream bug, not an empty answer: the agent
@@ -654,7 +671,7 @@ const execute = (
   _request: LLMRequest,
   _runtime: TransportRuntime,
   settings: AcpProviderSettings,
-): Effect.Effect<TransportExecution<string>, AIError, Scope.Scope> =>
+): Effect.Effect<TransportExecution, AIError, Scope.Scope> =>
   Effect.gen(function* () {
     // The mode is decided **before** everything else: `beginTurn` always
     // returns a `TurnSession`, and nothing after it knows (nor should know) which
@@ -707,50 +724,38 @@ const execute = (
     return { frames }
   })
 
-/** The transport, closed over its settings (the route is rebuilt for each). */
-export const makeTransport = (
-  settings: AcpProviderSettings,
-): Transport.Transport<AcpBody, AcpPrepared, string> => ({
+/** The transport, closed over its settings (the api is rebuilt for each model). */
+export const makeTransport = (settings: AcpProviderSettings) => ({
   id: `${ROUTE_ID}/transport`,
   prepare,
-  execute: (prepared, request, runtime) => execute(prepared, request, runtime, settings),
+  execute: (prepared: AcpPrepared, request: LLMRequest, runtime: TransportRuntime) =>
+    execute(prepared, request, runtime, settings),
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The route
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** The complete route, ready to produce a `LanguageModel`. */
-export const makeRoute = (settings: AcpProviderSettings): Route<AcpBody, AcpPrepared, undefined> => {
+/**
+ * Builds the `LanguageModel` for one model id: protocol + transport as an
+ * `Api.http` record, viewed through `LanguageModel.make`.
+ *
+ * Note: the placeholder baseURL is mandatory - the 2.5 executor refuses a
+ * model without one, and the ACP transport never calls it.
+ */
+export const makeModel = (settings: AcpProviderSettings, modelID: string): LanguageModel => {
   // The protocol is built **here**, hence with the settings: that is what
   // lets `systemSuffix` reach `body.from` with no global state.
   const protocol = makeProtocol(settings)
   const transport = makeTransport(settings)
-  const route = Route.make({
-    id: ROUTE_ID,
-    provider: providerIdOf(settings),
-    protocol,
-    // Mandatory placeholder - see `PLACEHOLDER_BASE_URL`.
-    endpoint: Endpoint.path("/", { baseURL: PLACEHOLDER_BASE_URL }),
-    // stdio: neither token nor header. `Auth.none` explicitly says "no HTTP
-    // authentication" rather than leaving it looking missing.
-    auth: Auth.none,
-    transport,
-  }).with({ compact: undefined })
-  // Local compatibility patch for OpenCode 2.5 hosts: the 2.5 runtime reads
-  // `api` on the returned LanguageModel and requires an Api.make-shaped
-  // record (protocol present). The ACP transport never calls this URL.
-  const api = {
+  const api = Api.http({
     name: ROUTE_ID,
-    kind: "language" as const,
+    kind: "language",
     protocol,
     path: "/",
-    baseURL: PLACEHOLDER_BASE_URL,
     transport,
-    compact: undefined,
-    with: () => api,
-  }
-  return { ...route, api } as Route<AcpBody, AcpPrepared, undefined>
+  }).with({ baseURL: PLACEHOLDER_BASE_URL })
+  return LanguageModel.make({ id: modelID, provider: providerIdOf(settings), api })
 }
 
 /** The reducer's state, re-exported so the tests only import the adapter. */
